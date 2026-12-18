@@ -177,12 +177,6 @@ class ClaudeResult:
     rate: dict | None = None
     limit_hit: bool = False
     limit_reset: float | None = None
-    # uuid последнего ответа модели основного диалога: точка вопроса для
-    # ответвления дела (--resume-session-at, опыт В1). Пусто: не пришло.
-    last_uuid: str = ""
-    # Ответвление с точки вопроса не открылось: сессию вопроса сжали (точки в
-    # ней больше нет) или её файла нет. Дело тогда отвечает по-старому.
-    fork_failed: bool = False
     # Процесс снят сигналом (/cancel, «стоп», «!»-поправка, /reset force).
     signalled: bool = False
 
@@ -213,7 +207,6 @@ class _Attempt:
     rate: dict | None = None
     # Первое событие рана: замер цены дела в процентах окна (журнал «claude done»).
     rate_first: dict | None = None
-    last_uuid: str = ""  # см. ClaudeResult
 
 
 def _describe_tool_use(evt: dict) -> str | None:
@@ -259,14 +252,6 @@ def _is_stale_session_error(stderr: str) -> bool:
     run_claude ловит это и авто-ретраит со свежей сессией.
     """
     return "no conversation found" in stderr.lower()
-
-
-def _is_fork_point_error(text: str) -> bool:
-    """Точки ответвления нет: после сжатия сессии claude не находит uuid
-    (\"No message found with message.uuid of: …\", проба 26.10.2026), или нет
-    самой сессии вопроса."""
-    low = text.lower()
-    return "no message found with message.uuid" in low or "no conversation found" in low
 
 
 def _request_context(evt: dict) -> int | None:
@@ -319,8 +304,7 @@ class _RequestTrack:
 
 def _request_fields(att: "_Attempt") -> dict:
     return {"requests": att.requests, "last_request_at": att.last_request_at,
-            "first_cache_read": att.first_cache_read, "first_cache_write": att.first_cache_write,
-            "last_uuid": att.last_uuid}
+            "first_cache_read": att.first_cache_read, "first_cache_write": att.first_cache_write}
 
 
 # Прогрев не готовит вход (run_claude): токен истекает раньше, и пинга нет.
@@ -405,14 +389,14 @@ def _format_error_text(returncode: int, out: dict | None, stderr_txt: str, raw_s
         low = msg.lower()
         if stop == "refusal":
             return _(
-                "⚠️ Claude отклонил запрос (refusal по Usage Policy — часто ложное "
+                "⚠️ Claude отклонил запрос (refusal по Usage Policy, часто ложное "
                 "срабатывание).\n\n{msg}\n\n"
                 "Можно переформулировать, /reset и повторить, или сменить модель: /model <имя>."
             ).format(msg=msg)
         if api_status == 404 or "selected model" in low or ("model" in low and "access" in low):
             return _(
                 "⚠️ {msg}\n\n"
-                "Это могло быть временно — попробуй повторить. Если повторяется — "
+                "Это могло быть временно: попробуй повторить. Если повторяется, "
                 "смени модель: /model <имя> (например sonnet или opus), "
                 "либо задай CLAUDE_MODEL в .env."
             ).format(msg=msg)
@@ -544,15 +528,6 @@ def resume_target(
     return existing
 
 
-# Ран /plan: инструменты мимо хука, которые действуют, а не читают
-# (субагенты, выход из плана, планировщики, сообщения другим сессиям).
-# Write и Edit в режиме plan не выполняет сам CLI; замка «только чтение» в
-# хуке с 04.11.2026 нет (решение Ивана).
-PLAN_DISALLOWED_TOOLS = (
-    "Task", "Agent", "ExitPlanMode", "Artifact", "ScheduleWakeup",
-    "CronCreate", "CronDelete", "RemoteTrigger", "PushNotification", "SendMessage",
-)
-
 _untrusted_dir: Path | None = None
 
 
@@ -623,9 +598,6 @@ async def run_claude(
     unexited: list[asyncio.subprocess.Process] | None = None,
     ask_id: int | None = None,
     warm_fork_sid: str = "",
-    fork_at: tuple[str, str] | None = None,
-    fresh_retry: bool = True,
-    deal_id: str = "",
 ) -> ClaudeResult:
     """Запустить claude -p для конкретного чата/темы.
 
@@ -674,15 +646,6 @@ async def run_claude(
         свежей сессией нет, подготовки входа нет (она запускает отдельный
         claude с сохранением; токен на грани, и пинга нет). session_id
         результата это сессия темы, cost_usd цена пинга.
-    fork_at - (sid, uuid): первый ход дела (опыт В1) в ответвлении сессии
-        вопроса с точки его ответа (--resume-session-at --fork-session), с
-        сохранением на диск. Номер новой сессии claude называет в событиях
-        (--session-id вместе с --fork-session он не соблюдает, проба 26.10):
-        учёт процессов и сессий переписывается на него по первому событию.
-        store не читается, сессия дела ложится в него после ответа.
-    fresh_retry=False - протухшая сессия не повторяется свежей: ход дела без
-        своего контекста хуже отказа.
-    deal_id - метка дела в строках «claude start/done».
     """
     # F1: пере-валидация hook settings если файл менялся.
     # Fail-closed: если hook стал невалиден, отказываемся запускать Claude
@@ -727,9 +690,7 @@ async def run_claude(
         # --verbose обязателен для stream-json в print-режиме.
         "--output-format", "stream-json",
         "--verbose",
-        # bypassPermissions по умолчанию; /plan передаёт "plan" — тогда Claude
-        # сначала предлагает план через ExitPlanMode (карточка с кнопками), а
-        # после одобрения мутации идут через обычный approve-hook.
+        # bypassPermissions по умолчанию: действия проверяет approve-hook.
         # Ран по чужому тексту в dontAsk: правило ask там отказ без вопроса.
         "--permission-mode", "dontAsk" if untrusted_sids is not None else permission_mode,
         "--settings", str(settings_path),
@@ -739,7 +700,6 @@ async def run_claude(
         # и выжег месячный лимит. Variadic <tools...> завершается следующим флагом
         # (--effort/--model/--resume), поэтому одного значения достаточно.
         "--disallowedTools", "Workflow",
-        *(PLAN_DISALLOWED_TOOLS if permission_mode == "plan" else ()),
     ]
     if untrusted_sids is not None:
         # Не --tools: набор инструментов тот же, что у обычного рана (см.
@@ -779,8 +739,8 @@ async def run_claude(
         child_env["CLAUDE_TG_SHOW_CHAT_KEY"] = show_chat_key
     else:
         child_env.pop("CLAUDE_TG_SHOW_CHAT_KEY", None)
-    # Сообщение Ивана, на которое отвечает ран: задача, заведённая из рана
-    # (task_new), ответит на него строкой итога после закрытия (19.10.2026).
+    # Сообщение Ивана, на которое отвечает ран: по нему otklik отличает живой
+    # ход от фонового (19.10.2026).
     if ask_id:
         child_env["CLAUDE_TG_ASK_ID"] = str(ask_id)
     else:
@@ -806,12 +766,6 @@ async def run_claude(
                     "--max-turns", "1"]
             active_sid = warm_fork_sid
             sid_short = f"{resume_sid[:8]} fork={warm_fork_sid[:8]}"
-        elif fork_at and resume_sid:
-            # Номер ответвления временный до первого события claude.
-            args = [claude_bin, *common, "--resume", resume_sid, "--resume-session-at", fork_at[1],
-                    "--fork-session"]
-            active_sid = new_session_id()
-            sid_short = f"{resume_sid[:8]} at={fork_at[1][:8]}"
         elif resume_sid:
             args = [claude_bin, *common, "--resume", resume_sid]
             active_sid = resume_sid
@@ -833,11 +787,10 @@ async def run_claude(
         # без привязки к концу строки (проект 22.10.2026, 1.6). Метка рана по
         # чужому тексту после model: так её не ждёт ни один разбор.
         log.info(
-            "claude %s chat=%s sid=%s cwd=%s effort=%s model=%s%s%s",
+            "claude %s chat=%s sid=%s cwd=%s effort=%s model=%s%s",
             "warm start" if warm_fork_sid else "start",
             chat_key, sid_short, cwd, effort or "(default)", model or "(default)",
             " untrusted=1" if untrusted_sids is not None else "",
-            f" deal={deal_id}" if deal_id else "",
         )
         # Начало следующего запроса к модели: старт процесса, потом событие
         # init и каждый результат инструмента. Метка не позже настоящего
@@ -896,28 +849,8 @@ async def run_claude(
         init_checked = False
         rate: dict | None = None
         rate_first: dict | None = None
-        last_uuid = ""
-        point_uuid = ""
         # Повтор свежей сессией после протухшего --resume не новый старт рана.
         run_start, on_run_start = on_run_start, None
-
-        def _rebind_sid(real: str) -> None:
-            # Ответвление: учёт процессов, сессий и мест карточек на настоящий
-            # номер, иначе подтверждение из хода дела не нашло бы свой чат.
-            nonlocal active_sid
-            old = active_sid
-            active_sid = real
-            if session_registry is not None and session_registry.get(chat_key) == old:
-                session_registry[chat_key] = real
-            if session_targets is not None and session_targets.pop(old, None) is not None:
-                session_targets[real] = (target_chat_id, target_thread_id)
-            runs.rebind(old, real, run_id)
-            for marks in (unattended_sids, untrusted_sids, poruch_sids, live_sids):
-                if marks is not None and old in marks:
-                    marks.discard(old)
-                    marks.add(real)
-            if on_session_start is not None:
-                on_session_start(real)
 
         async def _drive() -> tuple[bytes, bytes]:
             """Скормить prompt в stdin и читать stream-json построчно.
@@ -928,7 +861,6 @@ async def run_claude(
             (64 KiB) взаимно заблокировал бы нас и claude.
             """
             nonlocal final_event, ctx_last, ctx_max, compacted, init_checked, rate, rate_first
-            nonlocal last_uuid, point_uuid
             assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
             async def _readline() -> bytes:
@@ -972,11 +904,6 @@ async def run_claude(
                     if not isinstance(evt, dict):
                         continue
                     req.note(evt)
-                    if fork_at and isinstance(evt.get("session_id"), str) and evt["session_id"] != active_sid:
-                        _rebind_sid(evt["session_id"])
-                    if (evt.get("type") == "assistant" and not evt.get("parent_tool_use_id")
-                            and isinstance(evt.get("uuid"), str)):
-                        last_uuid = evt["uuid"]
                     if activity_cb is not None:
                         try:
                             activity_cb()
@@ -1009,9 +936,6 @@ async def run_claude(
                         continue
                     if evt.get("type") == "result":
                         final_event = evt
-                        # Точка вопроса: ответ модели, чей текст стал этим
-                        # result (из него бот берёт <<ASK>>).
-                        point_uuid = last_uuid
                         said = evt.get("result")
                         if isinstance(said, str) and said.strip() and evt.get("is_error") is not True:
                             result_texts.append(said)
@@ -1121,7 +1045,6 @@ async def run_claude(
             first_cache_write=req.first_write,
             rate=rate,
             rate_first=rate_first,
-            last_uuid=point_uuid,
         )
 
     # Роутер памяти закрепляет проект за сессией по первому сообщению и внутри
@@ -1136,8 +1059,6 @@ async def run_claude(
         existing = store.get(chat_key)
         if not existing:
             return ClaudeResult(text="warm: no session", is_error=True)
-    elif fork_at:
-        existing = fork_at[0]
     else:
         existing = resume_target(store, scope_store, chat_key, memory_scope_hint)
 
@@ -1155,8 +1076,6 @@ async def run_claude(
         att.resumed
         # Прогрев свежую сессию не заводит: она сохранилась бы на диск.
         and not warm_fork_sid
-        and fresh_retry
-        and not fork_at
         and not att.timed_out
         and att.returncode not in (0, -15, -9, 143, 137)
         # Ран снял Иван: свежая сессия пошла бы после его отмены (ревью Codex 27.11.2026).
@@ -1201,9 +1120,6 @@ async def run_claude(
             cost = _warm_cost(cost_totals, existing, total)
         else:
             cost = _answer_cost(cost_totals, err_sid, total, att.resumed)
-            if fork_at:
-                # Ошибочный первый ход дела: оценка от суммы сессии вопроса.
-                cost = _warm_cost(cost_totals, fork_at[0], total)
         return cost, total, err_sid
 
     if (att.returncode == 0 and user_stopped is not None and user_stopped()
@@ -1224,7 +1140,7 @@ async def run_claude(
             text=text, session_id=stop_sid, cost_usd=cost, session_cost_usd=total,
             context_tokens=att.ctx_last or 0, context_max=att.ctx_max, compacted=att.compacted,
             is_error=True, rate=att.rate,
-            # Тексты как у снятого сигналом: сводку «✅» тема задачи найдёт.
+            # Тексты как у снятого сигналом.
             texts=tuple(att.result_texts), **_request_fields(att), signalled=True,
         )
 
@@ -1259,7 +1175,6 @@ async def run_claude(
         diagnostic = stderr_txt + "\n" + str(out.get("result", "") if out else "")
         said = str((out.get("result") or "") if out else "") or stderr_txt
         limit_hit = (att.rate or {}).get("status") == "rejected" or limits.is_limit_error(said)
-        fork_failed = bool(fork_at) and att.requests == 0 and _is_fork_point_error(diagnostic)
         return ClaudeResult(
             text=text, session_id=att.active_sid,
             cost_usd=cost, session_cost_usd=total,
@@ -1270,7 +1185,6 @@ async def run_claude(
             texts=tuple(att.result_texts), **_request_fields(att),
             rate=att.rate, limit_hit=limit_hit,
             limit_reset=limits.hit_reset(att.rate, said) if limit_hit else None,
-            fork_failed=fork_failed,
         )
 
     out = att.final_event
@@ -1305,9 +1219,6 @@ async def run_claude(
             texts=tuple(att.result_texts), **_request_fields(att),
         )
     cost = _answer_cost(cost_totals, sid, total, att.resumed)
-    if fork_at:
-        # Сумма ответвления продолжает сумму сессии вопроса, как у прогрева.
-        cost = _warm_cost(cost_totals, fork_at[0], total)
     if out.get("session_id"):
         store.set(chat_key, sid)
         session_lost = False
@@ -1316,12 +1227,11 @@ async def run_claude(
     # ctx это вход последнего запроса, max за ран, input_sum прежняя сумма по
     # всем запросам рана (то, что до 13.10.2026 писалось как ctx).
     # untrusted=1 до limits: разбор limit_costs.py ждёт limits в конце строки.
-    log.info("claude done chat=%s sid=%s result_len=%d cost=%s session=$%.4f ctx=%s max=%d input_sum=%d%s%s limits=%s",
+    log.info("claude done chat=%s sid=%s result_len=%d cost=%s session=$%.4f ctx=%s max=%d input_sum=%d%s limits=%s",
              chat_key, sid[:8], len(result_text),
              f"${cost:.4f}" if cost is not None else "?", total,
              att.ctx_last if att.ctx_last is not None else "?", att.ctx_max, turn_input,
              " untrusted=1" if untrusted_sids is not None else "",
-             f" deal={deal_id}" if deal_id else "",
              limits.span(att.rate_first, att.rate))
     return ClaudeResult(
         text=result_text, session_lost=session_lost, session_id=sid,

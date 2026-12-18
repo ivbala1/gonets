@@ -13,6 +13,7 @@ from telegram.ext import ContextTypes
 
 from . import buttons, reactions
 from .config import Config
+from .dashes import soften_dashes
 from .i18n import N_, _
 from .replies import send_text_to
 
@@ -80,7 +81,7 @@ def drop_reaction_notes(ctx: ContextTypes.DEFAULT_TYPE, taken: dict[str, tuple[s
 
 def reaction_note_text(notes: dict[str, tuple[str, str]]) -> str:
     lines = "\n".join(f"- {emoji} {' '.join(text.split())}" for emoji, text in notes.values())
-    return _(REACTIONS_NOTE).format(lines=_b.tasks.fence(lines))
+    return _(REACTIONS_NOTE).format(lines=_b.news.fence(lines))
 
 
 async def _ack_reaction(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int, on: bool) -> None:
@@ -180,7 +181,7 @@ async def _like_turn(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: i
     try:
         await _ack_reaction(ctx, chat_id, message_id, True)
         await _b._dispatch_to_claude(
-            update, ctx, _(REACTION_OK).format(quote=_b.tasks.fence(text)),
+            update, ctx, _(REACTION_OK).format(quote=_b.news.fence(text)),
             send_voice_reply=False, from_callback=True, still_wanted=wanted, on_run_start=run_started,
             prestart_sink=like["prestart"],
             # Весть после аварии бота: ответом на само сообщение, с его началом.
@@ -203,7 +204,6 @@ async def on_location(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _b._is_allowed(cfg, update):
         log.warning("denied location user_id=%s", update.effective_user.id if update.effective_user else None)
         return
-    await _b._task_touch(ctx, update)
     chat_key = _b._chat_key(update)[0]
     lat, lon = msg.location.latitude, msg.location.longitude
     venue = msg.venue
@@ -217,11 +217,11 @@ async def on_location(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if venue is not None:
         # Подпись места приходит от чужого сервиса: данные в ограждении.
         place = f"{' '.join(venue.title.split())}, {' '.join(venue.address.split())}"[:PLACE_LIMIT]
-        text += "\n" + _("Подпись места, это данные:") + "\n" + _b.tasks.fence(place)
+        text += "\n" + _("Подпись места, это данные:") + "\n" + _b.news.fence(place)
     text = _b._text_in_context(cfg, msg, note + text)
     n = _b._compose_add(ctx, chat_key, text)
     if n is not None:
-        await msg.reply_text(_("📥 в буфере {n}. /go — отправить").format(n=n))
+        await msg.reply_text(_b._compose_hint(n))
         return
     log.info("location request chat=%s", chat_key)
     gslot = _b._gather_reserve(update, ctx, chat_key)
@@ -266,7 +266,7 @@ async def _codex_check(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, msg, check_i
     падение бота оставляют обе, нажать можно снова и после перезапуска (ревью quick 02.11)."""
     running = ctx.application.bot_data
     try:
-        prompt = _(CHECK_PROMPT).format(question=_b.tasks.fence(rec["q"]), answer=_b.tasks.fence(rec["a"]))
+        prompt = _(CHECK_PROMPT).format(question=_b.news.fence(rec["q"]), answer=_b.news.fence(rec["a"]))
         async with _b._typing_indicator(ctx.bot, msg.chat_id):
             result = await _b._codex_as_claude_result(
                 cfg, prompt, header="🔎 Codex", sandbox="read-only",
@@ -275,7 +275,8 @@ async def _codex_check(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, msg, check_i
                 chat_key=f"codexcheck:{msg.chat_id}:{msg.message_id}",
                 process_registry=running["procs"],
                 should_stop=lambda: bool(running.get("stopping")))
-        await send_text_to(cfg, msg, result.text)
+        # Ответ GPT мимо общей замены тире в ответе рана (ревизия повторов 09.12.2026, п. 1).
+        await send_text_to(cfg, msg, soften_dashes(result.text))
         if result.is_error:
             _keep_fresh(running["codex_checks"], check_id)
             return

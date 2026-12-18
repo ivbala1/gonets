@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result))
         return 0
     url = bridge_url(cfg, "/approve")
-    # permission_mode нужен серверу, чтобы отличить plan-ран от фонового;
+    # permission_mode сервер пишет в журнал отказа фоновому рану;
     # scheduled помечает oneshot-ран скилла, чью сессию бот не знает.
     body = {
         "tool_name": tool_name, "tool_input": tool_input, "session_id": session_id,
@@ -107,6 +107,12 @@ def main(argv: list[str] | None = None) -> int:
     }
     if reason:
         out["hookSpecificOutput"]["permissionDecisionReason"] = reason
+    # Вопрос в приложении (решение Ивана 17.12.2026): причину хука приложение
+    # не показывает, а описание команды Bash показывает; бот кладёт туда текст
+    # карточки. Только вместе с ask: готовое allow вход не меняет.
+    updated = data.get("updated_input")
+    if decision == "ask" and isinstance(updated, dict):
+        out["hookSpecificOutput"]["updatedInput"] = updated
     print(json.dumps(out))
     return 0
 

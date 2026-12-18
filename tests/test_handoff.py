@@ -255,6 +255,38 @@ class WaitTests(unittest.TestCase):
         self.assertFalse(any(c[0] == "editMessageText" for c in calls))
 
 
+class ArgErrorTests(unittest.TestCase):
+    """Ревизия повторов 09.12.2026, п. 5: ошибка вызова не кодом 2. У `wait`
+    код 2 значит «Иван не может», и агент по нему бросает сайт, пока Иван
+    решает капчу (`--timeout 580s` при `type=float`)."""
+
+    def _code(self, argv: list[str]) -> tuple[int, str]:
+        err = io.StringIO()
+        with patch.object(handoff, "_cmd_wait") as wait, patch.object(handoff, "_cmd_ask") as ask, \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            handoff.main(argv)
+        wait.assert_not_called()
+        ask.assert_not_called()
+        return cm.exception.code, err.getvalue()
+
+    def test_bad_call_exits_1_not_cant(self) -> None:
+        for argv in (["wait", "--id", "abc", "--timeout", "580s"],
+                     ["wait", "--timeout", "580"],
+                     ["ask"],
+                     ["nosuch"],
+                     []):
+            with self.subTest(argv=argv):
+                code, err = self._code(argv)
+                self.assertEqual(code, 1)
+                self.assertNotEqual(code, handoff.EXIT_CODES["cant"])
+                self.assertIn("claude_tg_bot.handoff", err)
+
+    def test_help_still_exits_0(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            handoff.main(["wait", "--help"])
+        self.assertEqual(cm.exception.code, 0)
+
+
 class PickTests(unittest.TestCase):
     def _press(self, action: str, *, message_id: int = 10, expired: bool = False,
                user: int = 7) -> tuple[dict, SimpleNamespace]:

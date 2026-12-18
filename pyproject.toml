@@ -26,4 +26,4 @@ claude-tg-bot = "claude_tg_bot.__main__:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-claude_tg_bot = ["locales/*.json", "skills/news_digest/*.json", "skills/news_digest/*.md"]
+claude_tg_bot = ["skills/news_digest/*.json", "skills/news_digest/*.md"]

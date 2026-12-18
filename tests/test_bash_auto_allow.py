@@ -169,7 +169,9 @@ class MemoryWriteAutoAllowTests(unittest.TestCase):
         self.assertIsNone(self.allowed(f"{self.mem} --scope personal --id x --file {link}"))
 
 
-_BOT_ROOT = Path("/home/user/src/claude-tg-bot")
+# Как в боте (`paths.BOT_ROOT`) корень без ссылок: на маке `/home` это ссылка
+# на `/System/Volumes/Data/home`, а проверка разворачивает путь черновиков.
+_BOT_ROOT = Path("/home/user/src/claude-tg-bot").resolve()
 
 
 class BotRepoWhitelistTests(unittest.TestCase):
@@ -199,7 +201,7 @@ class BotRepoWhitelistTests(unittest.TestCase):
             Path("/mnt/c/Users/user/!Obsidian/.codex/config.toml"),
             _BOT_ROOT / "src" / "claude_tg_bot" / "skills" / "chat_digest.py",
             _BOT_ROOT / "src" / "claude_tg_bot" / "approval.py",
-            _BOT_ROOT / "telegram-persona.md",
+            _BOT_ROOT / "rules" / "telegram-persona.md",
             _BOT_ROOT / ".env",
             _BOT_ROOT / ".venv" / "bin" / "python",
             state / "at_jobs.json",

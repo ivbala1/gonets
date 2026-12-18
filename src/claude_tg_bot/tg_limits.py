@@ -19,12 +19,10 @@ from .i18n import _
 log = logging.getLogger("claude_tg_bot.bot")
 
 
-def _limit_movable(task: dict | None, exec_task: dict | None, from_callback: bool,
-                   permission_mode: str) -> bool:
+def _limit_movable(from_callback: bool) -> bool:
     """Можно ли перенести запрос отложенным промптом (/at) на после сброса.
-    Нельзя: выполнение задачи и тема задачи (свой порядок одобрения), /plan,
-    ответ кнопкой. Там Иван повторяет сам."""
-    return task is None and exec_task is None and not from_callback and permission_mode != "plan"
+    Нельзя: ответ кнопкой. Там Иван повторяет сам."""
+    return not from_callback
 
 
 def _limit_retry_pending(ctx: ContextTypes.DEFAULT_TYPE, chat_key: str) -> bool:
@@ -82,11 +80,12 @@ async def _limit_hold(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, msg: Any, cha
                       unattended: bool, untrusted: bool, movable: bool, limit_retry: int,
                       event_ref: dict | None = None,
                       on_moved: Callable[[], None] | None = None,
-                      replaces: Collection[str] = ()) -> bool:
+                      replaces: Collection[str] = (), picks: Collection[dict] = ()) -> bool:
     """Резерв лимита Claude (limits.py): с 97% пятичасового или 99% недельного
     окна идёт только разговор Ивана в чате Домового. Остальное откладывается до
     сброса, а что ждать не может, пропускается с уведомлением. True: ран не
-    начинать."""
+    начинать. picks: ответы кнопкой этого запроса, отказ их называет (кнопок
+    на карточке уже нет)."""
     until = limits.reserve()
     if until is None:
         return False
@@ -110,6 +109,9 @@ async def _limit_hold(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, msg: Any, cha
             when=limits.clock(fire_at))
     else:
         text = head + _(": запрос не ушёл в Claude, повтори после {when}.").format(when=limits.clock(fire_at))
+        for pick in picks:
+            text += "\n" + _("Не ушёл ответ «{answer}» на вопрос «{question}».").format(
+                answer=pick.get("answer", ""), question=pick.get("question", ""))
     if text:
         with contextlib.suppress(Exception):
             # Из фоновой темы строка в личку: иначе ✅ отклика вернулся бы с
@@ -197,7 +199,7 @@ def _limit_follow_up(ctx: ContextTypes.DEFAULT_TYPE, answer: ClaudeResult, faile
         "сделано, и не повторяй сделанного. Оставшиеся поручения выполни и коротко отчитайся.\n\n"
         "Сообщение Ивана:\n{prompt}\n\nЧто Claude успел ответить до исчерпания:\n{done}"
         "\n\nОтвет Codex:\n{body}"
-    ).format(prompt=prompt, done=done or "—", body=answer.text[-3000:])
+    ).format(prompt=prompt, done=done or _("(ничего)"), body=answer.text[-3000:])
     fire_at = limits.fire_at(reset)
     if _limit_defer(ctx, chat_key, chat_id, thread_id, task, fire_at, limit_retry + 1):
         return dataclasses.replace(answer, text=answer.text + "\n\n" + _(
@@ -212,9 +214,10 @@ async def _limit_handle(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, result: Cla
                         unattended: bool, untrusted: bool, limit_retry: int, movable: bool,
                         agent_context: str, procs: dict, unexited: list,
                         event_ref: dict | None = None,
+                        user_stopped: Callable[[], bool] = lambda: False,
                         ) -> tuple[ClaudeResult, bool, tuple[str, ...]]:
     """Ран упал на исчерпании подписки. Сообщение Ивана (не фон, не чужой
-    текст, не задача, не /plan, не кнопка): ответ Codex только разговором,
+    текст, не задача, не кнопка): ответ Codex только разговором,
     всегда read-only. Остальное: повтор Claude после сброса. Возвращает
     результат, был ли Codex и ответы Claude до сбоя."""
     if movable and not unattended and not untrusted and cfg.codex_bin and cfg.codex_fallback:
@@ -232,6 +235,13 @@ async def _limit_handle(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, result: Cla
                 chat_key=chat_key, process_registry=procs,
                 should_stop=lambda: bool(ctx.application.bot_data.get("stopping")),
                 unexited=unexited)
+            if user_stopped():
+                # «Стоп» Ивана во время Codex: повтор после сброса не ставится
+                # (ревью 09.12.2026, С1), служебная метка в чат не идёт.
+                lines = answer.text.rstrip().splitlines()
+                if lines and lines[-1].strip() == LIMIT_TODO_MARK:
+                    answer = dataclasses.replace(answer, text="\n".join(lines[:-1]).rstrip())
+                return answer, True, result.texts
             if not answer.is_error:
                 return (_limit_follow_up(ctx, answer, result, chat_key, chat_id, thread_id, prompt,
                                          limit_retry=limit_retry), True, result.texts)

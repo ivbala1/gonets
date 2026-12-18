@@ -261,6 +261,11 @@ async def on_otklik_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     await _otklik_run(ctx, cfg, base, rec, lambda: _otklik_target(ctx, rec, update), prologue)
 
 
+async def _owner_rules(cfg: Config) -> str:
+    """Указания владельца карточек (OTKLIK_RUN_RULES) для задания по ✅."""
+    return await asyncio.to_thread(otklik.owner_rules, getattr(cfg, "otklik_run_rules", ""))
+
+
 async def _otklik_run(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, base: Path, rec: dict,
                       target: Callable[[], Update], prologue: Any = None, *, keep_if_rejected: bool = False,
                       **extra: Any) -> bool | None:
@@ -300,7 +305,7 @@ async def _otklik_run(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, base: Path, r
             await prologue()
         _otklik_queued(ctx, f"aid={oid}", sender)
         rejected = await _b._dispatch_to_claude(
-            target(), ctx, otklik.approved_prompt(rec, base),
+            target(), ctx, otklik.approved_prompt(rec, base, await _owner_rules(cfg)),
             send_voice_reply=False, from_callback=True, still_wanted=still_approved, fresh=fresh, **extra,
         )
         if rejected:
@@ -591,7 +596,7 @@ async def on_otklik_all_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
             await _otklik_show(ctx.bot, rec, base)
         _otklik_queued(ctx, f"batch={bid} n={len(picked)}", sender)
         if await _b._dispatch_to_claude(
-            _otklik_target(ctx, first, update), ctx, otklik.batch_prompt(picked, base),
+            _otklik_target(ctx, first, update), ctx, otklik.batch_prompt(picked, base, await _owner_rules(cfg)),
             send_voice_reply=False, from_callback=True, still_wanted=still_approved, fresh=fresh,
         ):
             reason = _("бот перезапускается")

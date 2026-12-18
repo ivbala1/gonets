@@ -430,25 +430,37 @@ async def on_run_watch_pick(update: _b.Update, ctx: ContextTypes.DEFAULT_TYPE) -
         log.debug("run watch card edit failed (ignored)", exc_info=True)
 
 
-async def _typing_loop(bot: Any, chat_id: int) -> None:
+# Как часто обновлять пометку чата: Telegram гасит её через ~5 с.
+CHAT_ACTION_EVERY_SEC = 5.0
+
+
+async def _typing_loop(bot: Any, chat_id: int, stop: asyncio.Event,
+                       action: str = ChatAction.TYPING) -> None:
     """Держит индикатор «печатает…» живым: Telegram гасит его через ~5 с,
-    а claude работает минуты. Сбой индикатора не должен ломать основной путь."""
-    while True:
+    а claude работает минуты. Сбой индикатора не должен ломать основной путь.
+    С action=RECORD_VOICE это «записывает голосовое», пока бот ждёт озвучку.
+    Выход по `stop`, а не только по отмене: anyio 4.15 (под httpx) при открытии
+    соединения изредка глотает отмену задачи, запрос возвращается как удачный,
+    и цикл жил после рана до перезапуска бота (сбой 28.11.2026)."""
+    while not stop.is_set():
         try:
-            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING, read_timeout=5)
+            await bot.send_chat_action(chat_id=chat_id, action=action, read_timeout=5)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.debug("chat action failed (ignored)", exc_info=True)
-        await asyncio.sleep(5.0)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), CHAT_ACTION_EVERY_SEC)
 
 
 @contextlib.asynccontextmanager
-async def _typing_indicator(bot: Any, chat_id: int):
-    task = asyncio.create_task(_typing_loop(bot, chat_id))
+async def _typing_indicator(bot: Any, chat_id: int, action: str = ChatAction.TYPING):
+    stop = asyncio.Event()
+    task = asyncio.create_task(_typing_loop(bot, chat_id, stop, action))
     try:
         yield
     finally:
+        stop.set()
         task.cancel()
 
 

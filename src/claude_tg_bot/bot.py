@@ -16,7 +16,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Collection
+from typing import Any, Awaitable, Callable, Collection, Sequence
 
 from telegram import (Chat, LinkPreviewOptions, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
                       ReplyParameters, Update)
@@ -38,9 +38,7 @@ from telegram.request import HTTPXRequest
 from .approval import (
     AUDIT_LOG_NAME,
     CARD_CHANGED,
-    PLAN_CARD_KEY,
     RUN_NOTES,
-    _SKILL_PYTHON,
     ApprovalRegistry,
     build_aiohttp_app,  # noqa: F401  lifecycle зовёт через модуль bot (_b)
     card_matches,
@@ -52,9 +50,12 @@ from .claude_runner import ClaudeResult, SessionStore, kill_process_tree, run_cl
 from .overrides import PersistentDict
 from .config import Config, EFFORT_LEVELS, agent_env, background_chat_keys, local_zone, now_local
 from . import procs as procs_mod
-from . import audit, bot_api_server, buttons, deals, handoff, hangs, inflight, limits, outbound, reactions, restart, retention, tasks, tg_api, transcripts  # noqa: F401  restart берут через модуль bot
+from . import audit, bot_api_server, buttons, handoff, hangs, inflight, limits, outbound, reactions, restart, retention, tg_api, wait_topic, waiting  # noqa: F401  restart берут через модуль bot
 from .skills.news_digest import core as news
 from .replies import (
+    ASK_MAX_CARDS,
+    WS_ASK_MAX,
+    excerpt,
     extract_ask_markers,
     extract_later_marker,
     extract_loud_marker,
@@ -62,6 +63,7 @@ from .replies import (
     extract_send_file_markers,
     send_file_max_bytes,
     extract_voice_marker,
+    _send_retrying,
     is_unconfirmed,
     load_full_text,
     plan_voice_series,
@@ -79,11 +81,11 @@ from .replies import (
     with_counter,
 )
 from .dashes import soften_dashes
-from .voice import (BILLING_URL, local_stt_ready, quota_exhausted, synthesize, transcribe,
-                    transcribe_local)
+from .voice import (BILLING_URL, local_stt_ready, quota_exhausted, speakable, synthesize, transcribe,
+                    transcribe_local, tts_available)
 from .i18n import _, N_
 from .compose import (  # noqa: F401  перенесено из bot.py
-    ComposeBuffer, Reservation, _compose_add, _compose_buffers, _compose_cancelled,
+    ComposeBuffer, Reservation, _compose_add, _compose_buffers, _compose_cancelled, _compose_hint,
     _compose_current, _compose_fill, _compose_release, _compose_reserve,
 )
 from .codex_fallback import (  # noqa: F401  перенесено из bot.py
@@ -102,14 +104,7 @@ from .tg_otklik import (  # noqa: F401  перенесено из bot.py
     otklik_reply_edit,
 )
 from .tg_deals import (  # noqa: F401  перенесено из bot.py
-    DEAL_FIRST_NOTE, _deal_finish, _deal_open, _deal_reply_target, _deal_swipe, _deal_turn,
-    _deal_update, _deals_resume, _news_edit, _send_deal_card, on_deal_pick, on_news_pick,
-)
-from .tg_tasks import (  # noqa: F401  перенесено из bot.py
-    ADD_PENDING, _is_task_ask_reply, _task_add_cost, _task_add_run, _task_card, _task_command,
-    _task_cost_seen, _task_do, _task_exec_finish, _task_for, _task_from_http, _task_note,
-    _task_seen_sha, _task_start, _task_thought, _task_touch, _task_touch_now, _task_turn,
-    _task_update, _tasks_housekeeping, _tasks_recover, _tasks_startup, _task_pump, on_task, on_task_pick,
+    _news_edit, on_news_pick, on_removed_pick,
 )
 from .tg_at import (  # noqa: F401  перенесено из bot.py
     _at_fire, at_put, on_at, _parse_at_when, _schedule_at_job, schedule_later,
@@ -119,7 +114,7 @@ from .tg_quick import (  # noqa: F401  реакции, геометка, про�
     reaction_notes,
 )
 from .tg_warm import (  # noqa: F401  перенесено из bot.py
-    _warm_after_run, _warm_forget, _warm_schedule, _warm_signature, _warm_skip_reason, _warm_tick,
+    _warm_after_run, _warm_schedule, _warm_signature, _warm_skip_reason, _warm_tick,
     _warm_resume_after, warm_restore,
 )
 from .tg_download import (  # noqa: F401  перенесено из bot.py
@@ -134,7 +129,7 @@ from .tg_limits import (  # noqa: F401  перенесено из bot.py
     LIMIT_RETRY_HEAD, _limit_retry_pending, _limit_talk_prompt, LIMIT_TODO_MARK,
 )
 from .tg_events import (  # noqa: F401  перенесено из bot.py
-    _event_ref, _events_resume, _make_event_wake,
+    _event_ref, _events_resume, _make_event_wake, _topic_note,
 )
 from .lifecycle import (  # noqa: F401  перенесено из bot.py
     _on_error, _on_post_init, _on_post_shutdown, _on_post_stop, on_restart_pick, _on_stop_signal,
@@ -145,15 +140,16 @@ from .tg_queue import (  # noqa: F401  перенесено из bot.py
     _busy_notice, _drop_busy_notice, _gather_cancel, _gather_fill, _gather_flush,
     _gather_flush_impl, GATHER_MAX_WAIT_SEC, _gather_pending, _gather_react, _gather_release,
     _gather_ready, _gather_reserve, _gather_send_now, _gather_take, GATHER_WINDOW_SEC, GatherBatch, GatherSlot,
-    _pack_cancel, PACK_NOTE, _pack_prompt, PackItem, _prestart_cancel, RunPrestart, _turn_packs,
-    TurnPack,
+    _pack_cancel, PACK_NOTE, _pack_prompt, PackItem, _prestart_cancel, RunPrestart, _stop_refusal_first,
+    _turn_packs, TurnPack,
 )
 from .tg_cards import (  # noqa: F401  перенесено из bot.py
-    _ask_answer_queued, _ask_button_label, _ask_cards_changed, _ask_pick_refusal, _ask_picks_queued,
-    ASK_REPEAT_HOLD_SEC, ASK_TTL_SEC, _ask_waiting, _bump_plan_generation, _card_msg_matches,
-    _dropped_plan_note, on_ask_pick, on_plan_pick, _plan_generation, _plan_snapshot, _send_ask_card,
-    _send_plan_card, _take_ask_cards,
+    _ask_answer_queued, _ask_button_label, _ask_cards_changed, _ask_pick_lost, _ask_pick_refusal, _ask_picks_queued,
+    ASK_REPEAT_HOLD_SEC, ASK_TTL_SEC, _ask_waiting, _card_msg_matches,
+    on_ask_pick, on_workshop_ask_pick,
+    _send_ask_card, _take_ask_cards, ws_ask_block,
 )
+from .tg_scripts import load_commands as _load_script_commands, on_script_command  # команды-программы
 from .tg_runstatus import (  # noqa: F401  перенесено из bot.py
     on_run_watch_pick, _run_waits_approval, _RunStatus, _typing_indicator,
 )
@@ -233,7 +229,7 @@ def _chat_key(update: Update) -> tuple[str, int, int | None]:
 def _session_epoch(ctx: ContextTypes.DEFAULT_TYPE, chat_key: str) -> int:
     """Счётчик сбросов сессии темы.
 
-    Растёт на /reset, /resume и idle-сбросе. Нужен там, где решение принято
+    Растёт на /reset и idle-сбросе. Нужен там, где решение принято
     по одному состоянию, а применяется позже: кнопка ASK, восстановление sid
     после «!»-прерывания. Сравнение эпох ловит то, что per-chat lock не ловит,
     потому что обработчики бегут конкурентно и лок держит только сам ран.
@@ -248,8 +244,8 @@ def _keep_failed_session(ctx: ContextTypes.DEFAULT_TYPE, chat_key: str, result: 
     лимит, рестарт бота): run_claude пишет sid только при удачном итоге, и
     следующее сообщение начинало разговор без сделанной работы (аудит 10.2026).
     Сессия есть на диске, если ран дошёл до модели (requests). Не трогаем:
-    ран в чужой сессии (сторож, дело), сохранённую сессию и сброс посреди рана
-    (/reset force, /resume: эпоха сменилась), а также отказ API на сам запрос
+    ран в чужой сессии (сторож), сохранённую сессию и сброс посреди рана
+    (/reset force: эпоха сменилась), а также отказ API на сам запрос
     (HTTP 4xx, кроме лимита): такую сессию следующий ран тоже не продолжит."""
     status = getattr(result, "api_error_status", None)
     if isinstance(status, int) and 400 <= status < 500 and status != 429:
@@ -273,10 +269,9 @@ def _session_will_change(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, chat_key: 
                          expect_epoch: int) -> bool:
     """Кнопка относится уже не к той сессии, что продолжит ран: эпоха
     сменилась или сменится сбросом в этом же ране. Без записи: проверка
-    стоит до лимита и хода в теме задачи (проект шага 1, 2.2). Из сбросов
-    диспетчера кнопке грозят только простой и смена отпечатка скоупа: fresh
-    кнопки вопроса и плана не передают, а сброс по чужому тексту бывает
-    только у фонового рана вне плана."""
+    стоит до лимита (проект шага 1, 2.2). Из сбросов диспетчера кнопке
+    грозят только простой и смена отпечатка скоупа: fresh кнопка вопроса не
+    передаёт, а сброс по чужому тексту бывает только у фонового рана."""
     if _session_epoch(ctx, chat_key) != expect_epoch:
         return True
     store: SessionStore = ctx.application.bot_data["sessions"]
@@ -295,10 +290,8 @@ def _session_will_change(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, chat_key: 
 # Следующий фоновый ран с полными правами в такой сессии стартует свежей
 # (_drop_untrusted_session): иначе вечернее пробуждение Домового читало бы
 # дневные сводки сторожа без карточек. Ключ по сессии, а не по чату: после
-# /reset или idle-сброса метка сама перестаёт действовать, а /resume старой
-# сессии её возвращает. Старше срока метки удаляются.
-# Не короче _SESSION_SCOPE_TTL_SEC: /resume старой сессии после чужого текста
-# иначе вернул бы её с полными правами (этап 2 уборки, 09.11.2026; было 30 дней).
+# /reset или idle-сброса метка сама перестаёт действовать. Старше срока
+# метки удаляются (этап 2 уборки, 09.11.2026; было 30 дней).
 _UNTRUSTED_MARK_TTL_SEC = 90 * 24 * 3600
 
 
@@ -326,41 +319,14 @@ def _drop_untrusted_session(
     return True
 
 
-# Скоуп памяти, с которым шла сессия: session_id -> подсказка скоупа (JSON-строка,
-# чтобы пустой скоуп отличался от неизвестного) в state/session_scopes.json.
-# /resume сверяет по нему, можно ли подцепить сессию в тему: роутер памяти
-# закрепляет заказчика за сессией и внутри неё не меняет (ревью 12.10.2026).
-_SESSION_SCOPE_TTL_SEC = 90 * 24 * 3600
-
-
-def _note_session_scope(ctx: ContextTypes.DEFAULT_TYPE, sid: str, scope_hint: str) -> None:
-    scopes: SessionStore | None = ctx.application.bot_data.get("session_scopes")
-    if scopes is None or not sid:
-        return
-    cutoff = time.time() - _SESSION_SCOPE_TTL_SEC
-    for old in [k for k in scopes.data if scopes.last_used(k) < cutoff]:
-        scopes.remove(old)
-    scopes.set(sid, json.dumps(scope_hint, ensure_ascii=False))
-    # Метка чужого текста стареет с той же точки, что скоуп: иначе сессия,
-    # продолжаемая обычными ранами, теряла бы её через срок от последнего
-    # чужого рана, пока /resume её ещё даёт (ревью Codex 09.11.2026).
+def _touch_untrusted_mark(ctx: ContextTypes.DEFAULT_TYPE, sid: str) -> None:
+    """Метка чужого текста стареет от последнего рана сессии, а не от
+    последнего чужого: иначе сессия, продолжаемая обычными ранами, теряла бы
+    её через срок (ревью Codex 09.11.2026)."""
     marks: SessionStore | None = ctx.application.bot_data.get("untrusted_sessions")
-    mark = marks.get(sid) if marks is not None else None
+    mark = marks.get(sid) if marks is not None and sid else None
     if mark is not None:
         marks.set(sid, mark)
-
-
-def _session_scope(ctx: ContextTypes.DEFAULT_TYPE, sid: str) -> str | None:
-    """Скоуп, с которым шла сессия; None, если бот её не запускал (терминал)."""
-    scopes: SessionStore | None = ctx.application.bot_data.get("session_scopes")
-    raw = scopes.get(sid) if scopes is not None else None
-    if raw is None:
-        return None
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    return value if isinstance(value, str) else None
 
 
 def _queued_count(ctx: ContextTypes.DEFAULT_TYPE, chat_key: str) -> int:
@@ -501,7 +467,7 @@ def _activate_pending_model(ctx: ContextTypes.DEFAULT_TYPE, target_key: str) -> 
 
 def _model_for(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, target_key: str) -> str:
     """Модель для чата/ветки: выбор на сессию, иначе закреплённая за темой,
-    иначе в теме задачи tasks.TASK_MODEL, иначе дефолт из cfg. Все выборы
+    иначе дефолт из cfg. Все выборы
     лежат в state/ и переживают рестарт. Пустая строка = дефолт CLI (не
     передаём --model)."""
     session_model = _session_model(ctx, target_key)
@@ -514,9 +480,6 @@ def _model_for(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, target_key: str) -> 
         return getattr(cfg, "workshop_model", "") or cfg.model
     if _is_otklik_topic(cfg, target_key):
         return getattr(cfg, "otklik_model", "") or cfg.model
-    chat_id, thread_id = _parse_chat_key(target_key)
-    if thread_id is not None and _task_for(cfg, chat_id, thread_id, ctx) is not None:
-        return tasks.TASK_MODEL
     return cfg.model
 
 
@@ -546,7 +509,7 @@ def _model_label(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, target_key: str) -
         return _("{name} ⏳ до конца сессии").format(name=name)
     if mark == "📌":
         return _("{name} 📌 закреплена за темой").format(name=name)
-    return _("{name} — дефолт").format(name=name)
+    return _("{name} (дефолт)").format(name=name)
 
 
 def _model_footer_note(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, target_key: str) -> str:
@@ -597,23 +560,39 @@ def _scope_note(ctx: ContextTypes.DEFAULT_TYPE, chat_key: str) -> str | None:
 
 async def _workshop_forward(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, chat_key: str,
                             thread_id: int | None, reply: str, failed: bool, question: str = "",
-                            loud: bool = False, brief: bool = False) -> None:
-    """Итог рана мастерской в личку: первая строка итога и суть, ссылка на тему
-    за подробностями; вопрос мастерской отдельной строкой в конце, обрезка
-    его не съедает. Сбой рана со звуком, даже если ран тихий (поиск, наряд);
-    итог с меткой <<LOUD>> тоже со звуком (сторож билетов на подтверждённую
-    цену, 05.11.2026), обычный итог без. brief: только первый абзац итога
-    (поручение на время: Ивану строка, ответ целиком в теме и файле, решение
-    Ивана 27.11.2026)."""
+                            loud: bool = False, asks: Sequence[tuple[str, list[str]]] = ()) -> None:
+    """Итог рана мастерской в личку целиком (до предела длины, дальше ссылка на
+    тему); вопрос мастерской отдельной строкой в конце, обрезка его не съедает.
+    asks: вопросы мастерской кнопками вместо строки question
+    (tg_cards.on_workshop_ask_pick, слова Ивана 02.12.2026): первый под итогом,
+    следующие (до WS_ASK_MAX) своими сообщениями в ответ на итог, лишние
+    и не влезшие в четверть предела строками «Вопрос: …» перед первым.
+    Сбой рана со звуком, даже если ран тихий (поиск, наряд); итог с меткой
+    <<LOUD>> тоже со звуком (сторож билетов на подтверждённую цену,
+    05.11.2026), обычный итог без. Дошедший итог мастерской это сообщение
+    Ивану, а не отчёт: без шапки «🛠 Мастерская», она только у сбоя (решение
+    Ивана 28.11.2026)."""
+    empty = not reply.strip()
     text = reply.strip() or _("(пустой ответ)")
     otk = _is_otklik_topic(cfg, chat_key)
-    if brief and not failed:
-        head_par, _sep, rest = text.partition("\n\n")
-        if rest.strip():
-            text = head_par.rstrip() + (_("\n… целиком в теме откликов") if otk else _("\n… целиком в теме мастерской"))
+    markup = None
+    more: list[tuple[str, list[str]]] = []
     # Предел Telegram в единицах UTF-16 (эмодзи по две), а не в знаках.
-    if utf16_len(question) > cfg.telegram_text_limit // 4:
-        question = split_for_telegram(question, cfg.telegram_text_limit // 4)[0].rstrip() + "…"
+    quarter = cfg.telegram_text_limit // 4
+    # С кнопками идут вопросы, чей блок влезает целиком (до WS_ASK_MAX),
+    # остальные строками «Вопрос: …» перед блоком первого.
+    fit = [a for a in asks if utf16_len(ws_ask_block(a)) <= quarter][:WS_ASK_MAX]
+    if fit:
+        lead = _asks_as_text([a for a in asks if a not in fit])
+        if utf16_len(lead) > quarter:
+            lead = split_for_telegram(lead, quarter)[0].rstrip() + _("\n… вопросы целиком в теме мастерской")
+        # Блок с кнопками целый и последний: нажатие читает вопрос из него
+        # (обрезанный отдал бы выбор чужому «❓» из итога, ревью 18.12.2026).
+        question = (lead + "\n\n" if lead else "") + ws_ask_block(fit[0])
+        markup = _ws_ask_markup(fit[0])
+        more = fit[1:]
+    elif utf16_len(question) > quarter:
+        question = split_for_telegram(question, quarter)[0].rstrip() + "…"
     cap = cfg.telegram_text_limit - 200 - utf16_len(question)
     if utf16_len(text) > cap:
         text = split_for_telegram(text, cap)[0].rstrip() + (_("\n… целиком в теме откликов") if otk else _("\n… целиком в теме мастерской"))
@@ -622,23 +601,59 @@ async def _workshop_forward(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, chat_ke
     if otk:
         head = _("📨 Отклики: сбой") if failed else _("📨 Отклики")
     else:
-        head = _("🛠 Мастерская: сбой") if failed else _("🛠 Мастерская")
+        # Пустой ответ без шапки не скажет, чей он.
+        head = _("🛠 Мастерская: сбой") if failed else (_("🛠 Мастерская") if empty else "")
     quiet = not (failed or loud)
     token = _SILENT_RUN.set(quiet)
     try:
-        await ctx.bot.send_message(cfg.primary_chat_id, f"{head}\n{text}", disable_notification=quiet,
-                                   link_preview_options=LinkPreviewOptions(is_disabled=True))
-    except Exception as e:
-        log.warning("workshop forward failed chat=%s", chat_key, exc_info=True)
-        if not is_unconfirmed(e):
-            # Итог не дошёл (длина, разметка, отказ Telegram): короткая строка
-            # вместо молчания; неподтверждённый обычно доходит, дубль не нужен.
-            with contextlib.suppress(Exception):
-                await ctx.bot.send_message(cfg.primary_chat_id, _(
-                    "{head}: итог рана не переслался в личку, он в теме").format(
-                        head=head), disable_notification=quiet)
+        sent = None
+        try:
+            sent = await ctx.bot.send_message(cfg.primary_chat_id, f"{head}\n{text}" if head else text,
+                                              disable_notification=quiet,
+                                              link_preview_options=LinkPreviewOptions(is_disabled=True),
+                                              **({"reply_markup": markup} if markup is not None else {}))
+        except Exception as e:
+            log.warning("workshop forward failed chat=%s", chat_key, exc_info=True)
+            if not is_unconfirmed(e):
+                # Итог не дошёл (длина, разметка, отказ Telegram): короткая строка
+                # вместо молчания; неподтверждённый обычно доходит, дубль не нужен.
+                with contextlib.suppress(Exception):
+                    await ctx.bot.send_message(cfg.primary_chat_id, _(
+                        "{head}: итог рана не переслался в личку, он в теме").format(
+                            head=head or _("🛠 Мастерская")), disable_notification=quiet)
+            elif more:
+                # Итог, скорее всего, дошёл, но номера его сообщения нет: кнопке
+                # не на что сослаться, остальные вопросы строками без кнопок.
+                with contextlib.suppress(Exception):
+                    await ctx.bot.send_message(cfg.primary_chat_id, _asks_as_text(more),
+                                               disable_notification=quiet)
+            # Вопросы без итога непонятны: они строками в теме.
+            more = []
+        # Остальные вопросы своими сообщениями в ответ на итог: нажатие берёт
+        # вопрос из своего сообщения, итог из того, на которое оно отвечает.
+        # Итога уже нет: Telegram откажет, вопрос уйдёт строкой. Пауза 429
+        # пережидается (replies._send_retrying), иначе вопрос остался бы в теме.
+        parent = getattr(sent, "message_id", None)
+        for a in more:
+            try:
+                await _send_retrying(lambda a=a: ctx.bot.send_message(
+                    cfg.primary_chat_id, ws_ask_block(a), disable_notification=quiet,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    reply_markup=_ws_ask_markup(a), reply_parameters=ReplyParameters(message_id=parent)))
+            except Exception as e:
+                log.warning("workshop question failed chat=%s", chat_key, exc_info=True)
+                if not is_unconfirmed(e):
+                    with contextlib.suppress(Exception):
+                        await _send_retrying(lambda a=a: ctx.bot.send_message(
+                            cfg.primary_chat_id, _asks_as_text([a]), disable_notification=quiet))
     finally:
         _SILENT_RUN.reset(token)
+
+
+def _ws_ask_markup(ask: tuple[str, list[str]]) -> Any:
+    """Кнопки вопроса мастерской: по одной на вариант, «wsq:N»."""
+    return buttons.markup([[{"text": _ask_button_label(n, opt), "data": f"wsq:{n}"}]
+                           for n, opt in enumerate(ask[1], 1)])
 
 
 @contextlib.asynccontextmanager
@@ -809,40 +824,9 @@ def _memory_scope_hint(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, chat_key: st
     """
     note = _scope_note(ctx, chat_key)
     if note:
-        # Тема задачи из /task: подсказка исходной темы целиком, как у неё
-        # самой. С общей пометкой обрезка до 1024 съела бы хвост подсказки и
-        # сменила бы закрепление (ревью 14.10).
-        origin = tasks.origin_hint(note)
-        return (note if origin is None else origin)[:1024]
+        return note[:1024]
     proj = _project_for(ctx, cfg, chat_key)
     return proj.key if proj is not None else ""
-
-
-# Правило карточки плана (шаг 2 карточек, решение Ивана 29.10.2026). Путь
-# питона тот же, что ждёт approval._plan_request.
-PLAN_NOTE = N_(
-    "Карточки подтверждения: чтение идёт без карточки. Перед первым изменяющим "
-    "действием (правка файлов, команды с записью, работа на серверах) запроси у "
-    "Ивана план одной отдельной командой Bash: {python} -m claude_tg_bot.skills.plan "
-    "'<что сделаешь, где (хосты, каталоги, службы), чем проверишь>'. Текст в "
-    "одинарных кавычках без одинарной кавычки внутри, до 2500 знаков. После «✅ Делай "
-    "план» шаги этого запуска идут без карточек, кроме удаления данных, истории git "
-    "и push, отправки наружу, секретов, перезагрузки, внешних сервисов и правки "
-    "механизма подтверждений. Хосты и бакеты для rsync, scp и aws s3 называй в плане: "
-    "копирование на неназванные идёт карточкой. Новое сообщение Ивана значит новый "
-    "запуск: нужен новый план. Ответ «план не нужен» значит, что действия здесь уже "
-    "разрешены. Мелкая разовая правка обходится без плана, своей карточкой. По "
-    "каталогу ищи инструментом Grep: grep -r и rg по каталогу в Bash идут карточкой."
-)
-
-
-def _plan_note(cfg: Config, chat_key: str, task_topic: bool = False) -> str:
-    # В темах задач свои правила (обдумывание, «Делай»): план там не выдаётся.
-    # В фоновой теме тоже: отправка по ✅ уже одобрена, карточка плана была бы лишней.
-    if (not getattr(cfg, "plan_cards", False) or chat_key in cfg.approve_auto_chat_keys or task_topic
-            or _is_background(cfg, chat_key)):
-        return ""
-    return _(PLAN_NOTE).format(python=_SKILL_PYTHON)
 
 
 def _persona_for(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, chat_key: str) -> str:
@@ -858,14 +842,6 @@ def _persona_for(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, chat_key: str) -> 
     else:
         proj = _project_for(ctx, cfg, chat_key)
         block = proj.append_prompt if proj is not None else ""
-    chat_s, _sep, thread_s = chat_key.partition(":")
-    try:
-        task_topic = bool(thread_s) and _task_for(cfg, int(chat_s), int(thread_s), ctx) is not None
-    except ValueError:
-        task_topic = False
-    plan = _plan_note(cfg, chat_key, task_topic)
-    if plan:
-        block = f"{block}\n\n{plan}" if block else plan
     if not block:
         return cfg.persona_text
     if cfg.persona_text:
@@ -927,12 +903,12 @@ async def on_scope(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if cur:
             await msg.reply_text(
                 _("📌 пометка этой темы:\n{cur}\n\n"
-                  "/scope <текст> — изменить, /scope clear — убрать.").format(cur=cur)
+                  "/scope <текст>: изменить, /scope clear: убрать.").format(cur=cur)
             )
         else:
             await msg.reply_text(
                 _("Пометки для этой темы нет.\n"
-                  "/scope <текст> — задать (напр.: «эта тема — проект Альфа, контекст в "
+                  "/scope <текст>: задать (напр.: «эта тема: проект Альфа, контекст в "
                   "~/src/alpha/CLAUDE.md»). Переживёт сброс сессии и рестарт.")
             )
         return
@@ -956,7 +932,7 @@ async def on_scope(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
     store.set(chat_key, arg)
     await msg.reply_text(
-        _("📌 пометка темы сохранена, сессия сброшена — память закрепляется за "
+        _("📌 пометка темы сохранена, сессия сброшена: память закрепляется за "
           "сессией по первому сообщению и внутри неё не меняется, поэтому новый "
           "скоуп требует новой сессии.")
     )
@@ -1108,7 +1084,7 @@ async def on_compose(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if chat_key in buffers:
         await msg.reply_text(
-            _("📥 буфер уже активен ({count} шт.) — /go отправит, /compose cancel сбросит.").format(count=buffers[chat_key].filled)
+            _("📥 буфер уже активен ({count} шт.): /go отправит, /compose cancel сбросит.").format(count=buffers[chat_key].filled)
         )
         return
     _gather_send_now(ctx, chat_key)
@@ -1116,8 +1092,8 @@ async def on_compose(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     gen[chat_key] = gen.get(chat_key, 0) + 1
     buffers[chat_key] = ComposeBuffer(generation=gen[chat_key])
     await msg.reply_text(
-        _("📥 compose-режим: сообщения копятся, /go — отправить всё одним промптом, "
-          "/compose cancel — сбросить.")
+        _("📥 compose-режим: сообщения копятся, /go отправит всё одним промптом, "
+          "/compose cancel сбросит.")
     )
 
 
@@ -1130,7 +1106,7 @@ async def on_go(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     buffers = _compose_buffers(ctx)
     buf = buffers.get(chat_key)
     if buf is None:
-        await msg.reply_text(_("Compose-режим не включён — /compose."))
+        await msg.reply_text(_("Compose-режим не включён, включить: /compose."))
         return
     if buf.sealed:
         # Второй /go по тому же буферу: первый уже забрал отправку на себя.
@@ -1151,17 +1127,27 @@ async def on_go(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(_("🗑 буфер отменён, ничего не отправляю."))
         return
     if not buf.ready:
-        await msg.reply_text(_("⚠️ часть вложений не успела обработаться — отправляю без них"))
+        await msg.reply_text(_("⚠️ часть вложений не успела обработаться, отправляю без них"))
     # Снимаем именно СВОЙ буфер: за время ожидания его могли отменить и создать новый.
     if buffers.get(chat_key) is buf:
         buffers.pop(chat_key, None)
     pieces = [x for x in buf.items if x]
     if not pieces:
-        await msg.reply_text(_("Буфер пуст — нечего отправлять."))
+        await msg.reply_text(_("Буфер пуст, нечего отправлять."))
         return
     prompt = "\n\n---\n\n".join(pieces)
     # Голос после /go включает только метка <<VOICE>> модели (с 08.11.2026).
     await _dispatch_to_claude(update, ctx, prompt, send_voice_reply=False)
+
+
+async def on_needed(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/needed: где Иван нужен, по важности (waiting.py)."""
+    cfg: Config = ctx.application.bot_data["cfg"]
+    if not _is_allowed(cfg, update):
+        return
+    text = await waiting.collect(ctx.application.bot_data, cfg)
+    await update.message.reply_text(text, parse_mode="HTML",
+                                    link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
 async def on_usage(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1174,7 +1160,7 @@ async def on_usage(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     npx = os.environ.get("NPX_BIN", "").strip() or shutil.which("npx")
     if not npx:
-        await msg.reply_text(_("⚠️ npx не найден — поставь node/pnpm или задай NPX_BIN в .env"))
+        await msg.reply_text(_("⚠️ npx не найден: поставь node/pnpm или задай NPX_BIN в .env"))
         return
     # Single-flight: подряд нажатый /usage не должен плодить npx-процессы.
     lock: asyncio.Lock = ctx.application.bot_data.setdefault("usage_lock", asyncio.Lock())
@@ -1194,7 +1180,7 @@ async def on_usage(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             await note.edit_text(_("⚠️ ccusage не запустился: {error}").format(error=type(e).__name__))
             return
         except TimeoutError:
-            await note.edit_text(_("⚠️ ccusage не отработал за 180с — прибил"))
+            await note.edit_text(_("⚠️ ccusage не отработал за 180с, прибил"))
             return
     if rc != 0:
         await note.edit_text(_("⚠️ ccusage rc={rc}\n{stderr}").format(rc=rc, stderr=stderr[:300]))
@@ -1209,7 +1195,7 @@ async def on_usage(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await note.edit_text(_("⚠️ ccusage вернул неожиданный формат"))
         return
     if not blocks:
-        await note.edit_text(_("Активного 5-часового окна нет — расход сейчас не идёт.") + _usage_limit_line())
+        await note.edit_text(_("Активного 5-часового окна нет, расход сейчас не идёт.") + _usage_limit_line())
         return
     b = blocks[0]
     lines = [_("🪟 Текущее 5-часовое окно:")]
@@ -1233,7 +1219,7 @@ async def on_usage(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if proj_total is not None:
         lines.append(_("• прогноз к концу окна: ~{k}k токенов").format(k=proj_total // 1000))
     lines.append(_usage_limit_line() or
-                 _("\nЛимит окна Anthropic не публикует — сравнивай с обычными своими значениями."))
+                 _("\nЛимит окна Anthropic не публикует: сравнивай с обычными своими значениями."))
     await note.edit_text("\n".join(lines))
 
 
@@ -1250,23 +1236,6 @@ def _usage_limit_line() -> str:
         return ""
     return "\n" + _("Лимит подписки по последнему рану: {summary} (общий с маком, снимок может отставать).").format(
         summary=got)
-
-
-async def on_plan(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """/plan <задача>: сначала план (карточка с кнопками через ExitPlanMode),
-    выполнение только после «✅ Выполнять». Для prod-правок с телефона."""
-    cfg: Config = ctx.application.bot_data["cfg"]
-    if not _is_allowed(cfg, update):
-        return
-    msg = update.message
-    parts = (msg.text or "").split(maxsplit=1)
-    task = parts[1].strip() if len(parts) > 1 else ""
-    if not task:
-        await msg.reply_text(_("Формат: /plan <задача>. Claude предложит план, выполнение — после одобрения."))
-        return
-    await _dispatch_to_claude(
-        update, ctx, task, send_voice_reply=False, permission_mode="plan", unattended=True,
-    )
 
 
 # ---- /at: разовый отложенный промпт («через час проверь деплой») ----
@@ -1299,177 +1268,9 @@ def _current_sid(ctx: ContextTypes.DEFAULT_TYPE, chat_key: str) -> str | None:
     active: dict[str, str] = ctx.application.bot_data.get("active_sessions") or {}
     store: SessionStore = ctx.application.bot_data["sessions"]
     if ctx.application.bot_data.get("foreign_running", {}).get(chat_key):
-        # Идёт ран сторожа в своей сессии: /export и /handback про сессию темы.
+        # Идёт ран сторожа в своей сессии: /status показывает сессию темы.
         return store.get(chat_key)
     return active.get(chat_key) or store.get(chat_key)
-
-
-async def on_export(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Выгрузить транскрипт сессии темы в Markdown-файл."""
-    cfg: Config = ctx.application.bot_data["cfg"]
-    if not _is_allowed(cfg, update):
-        return
-    msg = update.message
-    chat_key, _unused, _unused = _chat_key(update)
-    sid = _current_sid(ctx, chat_key)
-    if not sid:
-        await msg.reply_text(_("Нет сессии в этом чате/теме — экспортировать нечего."))
-        return
-    md = transcripts.export_markdown(cfg.claude_cwd, sid)
-    if md is None:
-        await msg.reply_text(_("⚠️ транскрипт сессии {sid} не найден в ~/.claude/projects.").format(sid=sid[:8]))
-        return
-    buf = io.BytesIO(md.encode("utf-8"))
-    await msg.reply_document(
-        document=buf,
-        filename=f"session-{sid[:8]}.md",
-        caption=_("экспорт сессии {sid} · {chars} chars").format(sid=sid[:8], chars=len(md)),
-    )
-
-
-async def on_handback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Выдать команду для продолжения сессии в терминале."""
-    cfg: Config = ctx.application.bot_data["cfg"]
-    if not _is_allowed(cfg, update):
-        return
-    msg = update.message
-    chat_key, _unused, _unused = _chat_key(update)
-    sid = _current_sid(ctx, chat_key)
-    if not sid:
-        await msg.reply_text(_("Нет сессии в этом чате/теме — передавать нечего."))
-        return
-    await msg.reply_text(
-        _("Продолжить эту сессию в терминале:\n"
-          "<code>cd {cwd} && claude --resume {sid}</code>").format(cwd=cfg.claude_cwd, sid=sid),
-        parse_mode="HTML",
-    )
-
-
-async def on_resume(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Браузер последних сессий проекта: выбрать и подцепить в эту тему."""
-    cfg: Config = ctx.application.bot_data["cfg"]
-    if not _is_allowed(cfg, update):
-        return
-    msg = update.message
-    chat_key, _unused, _unused = _chat_key(update)
-    sessions = transcripts.list_sessions(cfg.claude_cwd, limit=6)
-    if not sessions:
-        await msg.reply_text(_("Транскриптов не найдено."))
-        return
-    # callback_data ограничена 64 байтами — chat_key+sid не влезают, поэтому
-    # реестр токенов в bot_data (перезаписывается каждым /resume).
-    options: dict[str, tuple[str, str]] = {}
-    rows = []
-    for s in sessions:
-        token = uuid.uuid4().hex[:8]
-        options[token] = (chat_key, s.session_id)
-        rows.append([{"text": f"{s.when} · {s.preview[:40]}", "data": f"resume:{token}"}])
-    ctx.application.bot_data["resume_options"] = options
-    await msg.reply_text(
-        _("Какую сессию подцепить в эту тему?"),
-        reply_markup=buttons.markup(rows),
-    )
-
-
-async def on_resume_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    cfg: Config = ctx.application.bot_data["cfg"]
-    query = update.callback_query
-    if query is None:
-        return
-    user = update.effective_user
-    if user is None or user.id not in cfg.allowed_user_ids:
-        return
-    try:
-        await query.answer()
-    except Exception:
-        log.debug("callback answer failed (ignored)", exc_info=True)
-    token = (query.data or "").split(":", 1)[-1]
-    options: dict[str, tuple[str, str]] = ctx.application.bot_data.get("resume_options") or {}
-    picked = options.pop(token, None)
-    if picked is None:
-        try:
-            await query.edit_message_text(_("⚠️ выбор устарел — повтори /resume"))
-        except Exception:
-            pass
-        return
-    chat_key, sid = picked
-    # Во время активного рана подцеплять нельзя: run_claude в конце сделает
-    # store.set своего sid и молча затрёт выбор (окно — вся длительность рана).
-    if _chat_lock(ctx, chat_key).locked():
-        try:
-            await query.edit_message_text(
-                _("⚠️ в этой теме сейчас работает claude — /cancel, потом /resume заново")
-            )
-        except Exception:
-            pass
-        return
-    store: SessionStore = ctx.application.bot_data["sessions"]
-    fp: SessionStore | None = ctx.application.bot_data.get("scope_fingerprints")
-    hint = _memory_scope_hint(ctx, cfg, chat_key)
-    # Одна сессия не делится между темами: карточки, фоновые права и транскрипт
-    # привязаны к session_id, два --resume смешали бы их. Сессия другой темы
-    # переносится сюда, пока там не идёт ран, и только при том же скоупе:
-    # роутер памяти закрепляет заказчика за сессией (ревью 12.10.2026).
-    owners = [k for k, e in store.data.items() if e.get("v") == sid and k != chat_key]
-    active: dict[str, str] = ctx.application.bot_data.get("active_sessions") or {}
-    if any(v == sid and k != chat_key for k, v in active.items()) or any(
-        _chat_lock(ctx, k).locked() for k in owners
-    ):
-        try:
-            await query.edit_message_text(
-                _("⚠️ эта сессия сейчас работает в другой теме, подцепить её сюда нельзя")
-            )
-        except Exception:
-            pass
-        return
-    origin = _session_scope(ctx, sid)
-    if origin is None and owners and fp is not None:
-        origin = fp.get(owners[0]) or ""
-    if origin is None and store.get(chat_key) == sid and fp is not None:
-        # Своя текущая сессия темы, начатая до записи скоупа по sid (ревью 11.10.2026).
-        origin = fp.get(chat_key) or ""
-    if origin is None and hint:
-        # Скоуп неизвестен (сессия из терминала, до этого выпуска, снятая
-        # /reset): в тему заказчика её не подцепляем, роутер мог закрепить
-        # за ней другого заказчика (ревью 11.10.2026).
-        try:
-            await query.edit_message_text(
-                _("⚠️ с каким скоупом шла сессия {sid}, неизвестно: её начинал не бот "
-                  "или она старше записи скоупов. У этой темы скоуп «{hint}», а память "
-                  "закрепляется за сессией, поэтому подцепить её сюда нельзя: продолжи её "
-                  "в терминале или в теме без скоупа.").format(sid=sid[:8], hint=hint[:60])
-            )
-        except Exception:
-            pass
-        return
-    if origin is not None and origin != hint:
-        try:
-            await query.edit_message_text(
-                _("⚠️ сессия {sid} шла со скоупом «{origin}», а у этой "
-                  "темы «{hint}». Память закрепляется за сессией, поэтому "
-                  "подцепить её сюда нельзя: смени /scope темы или начни новую сессию.").format(
-                    sid=sid[:8], origin=origin[:60] or _("без скоупа"), hint=hint[:60] or _("без скоупа"))
-            )
-        except Exception:
-            pass
-        return
-    for k in owners:
-        store.remove(k)
-        _bump_session_epoch(ctx, k)
-    store.set(chat_key, sid)
-    _bump_session_epoch(ctx, chat_key)
-    # Отпечаток scope: без него resume_target увидит «смену scope» и сбросит
-    # только что подцепленную сессию перед первым же сообщением.
-    if fp is not None:
-        fp.set(chat_key, hint)
-    moved = _(" Из другой темы она снята: там следующее сообщение начнёт новую.") if owners else ""
-    try:
-        await query.edit_message_text(
-            _("⤴️ подцеплена сессия {sid} — следующее сообщение продолжит её.").format(sid=sid[:8])
-            + moved
-        )
-    except Exception:
-        log.exception("resume confirm failed")
 
 
 async def on_forum_topic(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1553,7 +1354,7 @@ async def on_effort(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         suffix = "" if target_key in overrides else _(" (дефолт {level})").format(level=cfg.effort_level)
         await msg.reply_text(
             _("effort в этой ветке: {cur}{suffix}\n"
-              "Уровни: {levels}. /effort default — вернуть дефолт.").format(
+              "Уровни: {levels}. /effort default вернёт дефолт.").format(
                 cur=cur, suffix=suffix, levels=', '.join(EFFORT_LEVELS))
         )
         return
@@ -1593,8 +1394,8 @@ async def on_model(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         cur = _model_for(ctx, cfg, target_key)
         default_disp = cfg.model or _("(дефолт CLI)")
         # callback_data ограничена 64 байтами, target_key + длинный id модели
-        # не влезают, поэтому реестр токенов в bot_data (как в /resume,
-        # перезаписывается каждым /model).
+        # не влезают, поэтому реестр токенов в bot_data
+        # (перезаписывается каждым /model).
         options: dict[str, tuple[str, str]] = {}
         rows = []
         origin = _("из .env")
@@ -1746,6 +1547,29 @@ async def on_model_pin(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         pass
 
 
+TASK_GONE = N_("Напиши поручение Домовому в личку: он сам вынесет дело в сессию в приложении")
+
+
+async def on_task(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/task больше ничего не заводит: темы задач убраны 03.12.2026 (решение
+    Ивана: одно дело = одна сессия в приложении, выносит Домовой)."""
+    if not _is_allowed(ctx.application.bot_data["cfg"], update) or update.message is None:
+        return
+    await update.message.reply_text(_(TASK_GONE))
+
+
+REMOVED_COMMANDS = ("plan", "resume", "export", "handback")
+
+
+async def on_removed_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/plan, /resume, /export, /handback убраны 03.12.2026 (решение Ивана):
+    без ответа команда по привычке пропала бы молча (`on_text` команд не берёт)."""
+    if not _is_allowed(ctx.application.bot_data["cfg"], update) or update.message is None:
+        return
+    word = ((update.message.text or "").split() or ["/"])[0].split("@")[0]
+    await update.message.reply_text(_("Команда {cmd} убрана 03.12.2026: напиши, что нужно, словами").format(cmd=word))
+
+
 async def on_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     cfg: Config = ctx.application.bot_data["cfg"]
     user = update.effective_user
@@ -1769,13 +1593,8 @@ async def on_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "/status: что сейчас происходит\n"
         "/reset [force]: новый разговор в этой теме (force = сначала остановить ответ)\n"
         "/keys [off]: кнопки «Новый диалог», «Стоп», «Статус» под полем ввода\n"
-        "/plan <задача>: сначала план с кнопками, выполнение после ✅\n"
-        "/task <что сделать>: отдельная тема задачи в группе «Новостей» (обсуждение, "
-        "проект под «▶️ Делай», выполнение, итог)\n"
         "/compose … /go: накопить сообщения и отправить одним\n"
         "/at 45m|14:30 <текст>: отложенный запрос (/at: список, /at cancel <id>)\n"
-        "/resume: подцепить одну из последних сессий, /export: сессию в Markdown, "
-        "/handback: команда для терминала\n"
         "/model, /effort: модель и глубина рассуждений этой темы\n"
         "/scope [текст|clear]: пометка темы, переживает сброс сессии\n"
         "/usage: расход 5-часового окна подписки\n"
@@ -1858,7 +1677,7 @@ async def _reset_session(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, chat_key: 
     note = _(" · активный claude прибит") if killed else ""
     return _("Сессия сброшена (была: {prev}){note}. "
              "Следующее сообщение начнёт новый разговор.{revert}").format(
-        prev=prev[:8] if prev else '—', note=note,
+        prev=prev[:8] if prev else '-', note=note,
         revert=_model_reverted_note(ctx, cfg, chat_key, session_model))
 
 
@@ -2145,19 +1964,16 @@ async def on_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if procs_mod.running(proc):
         proc_line = f"running pid={proc.pid}"
         side = ctx.application.bot_data.get("foreign_running", {}).get(chat_key)
-        if isinstance(side, str) and side.startswith("deal:"):
-            proc_line += _(" · ход дела {deal} в его сессии {sid}").format(
-                deal=side[5:], sid=(active_sessions.get(chat_key) or "")[:8])
-        elif side:
+        if side:
             proc_line += _(" · ран по чужому тексту в своей сессии {sid}").format(
                 sid=(active_sessions.get(chat_key) or "")[:8])
     up_min = int(time.time() - started) // 60
     uptime = _("{h} ч {m} мин").format(h=up_min // 60, m=up_min % 60)
     pending_count = registry.pending_count
-    openai_ok = ctx.application.bot_data.get("openai") is not None
+    openai_ok = tts_available(ctx.application.bot_data.get("openai"), cfg)
     # Скоупинг проекта по имени темы — показываем, что бот «думает» про эту тему
     # (помогает поймать промах кэша имён: тема создана пока бот лежал и т.п.).
-    project_line = "—"
+    project_line = "-"
     if cfg.projects:
         topic_names: SessionStore | None = ctx.application.bot_data.get("topic_names")
         cached = topic_names.get(chat_key) if topic_names is not None else None
@@ -2165,11 +1981,11 @@ async def on_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if proj is not None:
             project_line = _("{key} (тема: {topic!r})").format(key=proj.key, topic=cached)
         elif cached:
-            project_line = _("— (тема {topic!r} не совпала ни с одним проектом)").format(topic=cached)
+            project_line = _("нет (тема {topic!r} не совпала ни с одним проектом)").format(topic=cached)
         else:
-            project_line = _("— (имя темы не в кэше)")
+            project_line = _("нет (имя темы не в кэше)")
     scope_note = _scope_note(ctx, chat_key)
-    scope_line = _("есть (перебивает авто)") if scope_note else "—"
+    scope_line = _("есть (перебивает авто)") if scope_note else "-"
     model_cur = _model_label(ctx, cfg, chat_key)
     memory_line = await _memory_status_line()
     workshop_line = _workshop_status(ctx, cfg) + _otklik_status(ctx, cfg) + _cost_day_line(ctx)
@@ -2190,7 +2006,7 @@ async def on_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
           "pending approvals (всего по боту): {pending_count}\n"
           "voice: {voice}\n"
           "memory: {memory_line}").format(
-            uptime=uptime, chat_key=chat_key, sid=sid[:8] if sid else '—', proc_line=proc_line,
+            uptime=uptime, chat_key=chat_key, sid=sid[:8] if sid else '-', proc_line=proc_line,
             project_line=project_line, scope_line=scope_line, model=model_cur,
             effort=_effort_for(ctx, cfg, chat_key),
             pending_count=pending_count, voice='on' if openai_ok else 'off',
@@ -2233,13 +2049,26 @@ async def _refuse_all(msg: Any, gathered: Any, text: str) -> None:
             log.debug("refusal notice failed (ignored)", exc_info=True)
 
 
-def _drained_find(store: SessionStore, chat_key: str, skip: Any = ()) -> tuple[str, dict] | None:
+async def _refuse_gathered(gathered: Any) -> None:
+    """Прочим сообщениям склейки, когда отказ с причиной дан первому: иначе
+    они молчат, хотя тоже не ушли (ревью 09.12.2026)."""
+    if gathered:
+        await _refuse_all(gathered[0], gathered[1:], _(
+            "⚠️ сообщение не ушло в Claude, причина в ответе на первое: повтори"))
+
+
+def _drained_find(store: SessionStore, chat_key: str, skip: Any = (), *,
+                  picks: bool = False) -> tuple[str, dict] | None:
+    """Запись темы, отложенная на перезапуск. picks: и ответы кнопкой
+    (_drain_defer_pick): их текст в чужую запись не дописывается и новым
+    сообщением не увозится, у них своя сверка сессии."""
     for jid, entry in store.data.items():
         try:
             payload = json.loads(entry["v"])
         except (json.JSONDecodeError, KeyError, TypeError):
             continue
-        if payload.get("drained") and payload.get("chat_key") == chat_key and jid not in skip:
+        if (payload.get("drained") and payload.get("chat_key") == chat_key and jid not in skip
+                and (picks or not payload.get("pick"))):
             return jid, payload
     return None
 
@@ -2268,6 +2097,18 @@ def _drain_defer(ctx: ContextTypes.DEFAULT_TYPE, update: Update, prompt: str, *,
     payload.update(pieces=pieces, prompt=_DRAIN_JOINER.join(t for _ts, t in pieces),
                    voice=bool(payload.get("voice")) or voice,
                    rids=[*payload.get("rids", []), *own_rids])
+    _drain_save(ctx, jid, payload, own_rids, replaces)
+    log.info("drain: deferred chat=%s jid=%s pieces=%d", chat_key, jid, len(pieces))
+    if found is None:
+        return _("♻️ бот ждёт конца работы для перезапуска: "
+                 "сообщение уйдёт в Claude сразу после него (отмена: /cancel)")
+    return _("♻️ и это уйдёт после перезапуска, всего {count} сообщ.").format(count=len(pieces))
+
+
+def _drain_save(ctx: ContextTypes.DEFAULT_TYPE, jid: str, payload: dict, own_rids: Collection[str],
+                replaces: Collection[str] = ()) -> None:
+    """Запись отложенного на диск; записи inflight его сообщений снимаются после."""
+    store: SessionStore = ctx.application.bot_data["at_jobs"]
     # Сбой записи файла: память возвращается к снимку (снятые записи и
     # прежний вид своей, в прежнем порядке: _drained_find берёт первую), как
     # в tg_at.at_put; форма at_put не годится: запись может быть найденной и
@@ -2284,11 +2125,67 @@ def _drain_defer(ctx: ContextTypes.DEFAULT_TYPE, update: Update, prompt: str, *,
     state_dir = _inflight_dir(ctx.application)
     for rid in own_rids:
         inflight.remove(state_dir, rid)
-    log.info("drain: deferred chat=%s jid=%s pieces=%d", chat_key, jid, len(pieces))
-    if found is None:
-        return _("♻️ бот ждёт конца работы для перезапуска: "
-                 "сообщение уйдёт в Claude сразу после него (отмена: /cancel)")
-    return _("♻️ и это уйдёт после перезапуска, всего {count} сообщ.").format(count=len(pieces))
+
+
+def _drain_defer_pick(ctx: ContextTypes.DEFAULT_TYPE, update: Update, prompt: str, picked: dict, *,
+                      arrived: float, rids: Collection[str | None] = ()) -> str:
+    """Отложить до рестарта ответ кнопкой (случай 17.12.2026). Возвращает
+    строку ответа Ивану, при неудаче отказ с вопросом и ответом. Каждый ответ
+    своей записью: счётчик эпох рестарта не переживает, и сессия сверяется по
+    id (_drained_pick_stale). Ответ на вопрос рана по чужому тексту или в
+    особом режиме прав не откладывается: запись этих ограничений не хранит."""
+    cfg: Config = ctx.application.bot_data["cfg"]
+    chat_key, chat_id, thread_id = _chat_key(update)
+    if _session_will_change(ctx, cfg, chat_key, picked.get("epoch")):
+        return _ask_pick_refusal(picked)
+    sid = ctx.application.bot_data["sessions"].get(chat_key)
+    if (ctx.application.bot_data.get("at_jobs") is None or not sid or picked.get("untrusted")
+            or picked.get("permission_mode", "bypassPermissions") != "bypassPermissions"):
+        return _ask_pick_lost(picked)
+    own_rids = [r for r in rids if r is not None]
+    jid = uuid.uuid4().hex[:6]
+    try:
+        _drain_save(ctx, jid, {
+            "chat_key": chat_key, "chat_id": chat_id, "thread_id": thread_id,
+            "fire_at": arrived, "drained": True, "voice": False,
+            "pieces": [[arrived, prompt]], "prompt": prompt, "rids": own_rids,
+            "pick": {"question": picked.get("question", ""), "answer": picked.get("answer", ""), "sid": sid},
+        }, own_rids)
+    except Exception:
+        log.exception("drain: button answer not deferred chat=%s", chat_key)
+        return _ask_pick_lost(picked)
+    log.info("drain: deferred button answer chat=%s jid=%s", chat_key, jid)
+    return _("♻️ бот ждёт конца работы для перезапуска: ответ «{answer}» уйдёт в Claude "
+             "сразу после него (отмена: /cancel)").format(answer=picked.get("answer", ""))
+
+
+def _drained_pick_stale(ctx: ContextTypes.DEFAULT_TYPE, chat_key: str, pick: dict) -> bool:
+    """Отложенный ответ кнопкой относится уже не к той сессии темы."""
+    sessions: SessionStore = ctx.application.bot_data["sessions"]
+    return sessions.get(chat_key) != pick.get("sid") or _session_will_change(
+        ctx, ctx.application.bot_data["cfg"], chat_key, _session_epoch(ctx, chat_key))
+
+
+async def _drain_queued(ctx: ContextTypes.DEFAULT_TYPE, update: Update, items: list[PackItem], *,
+                        arrived: float) -> None:
+    """Ждавшее замка, среди которого есть ответ кнопкой, при перезапуске:
+    каждое своей записью и своей строкой. И при остановке (stopping: «Перезапустить
+    сейчас», рестарт службы): запись синхронная, как у _gather_stop_defer."""
+    refusal = _("⚠️ бот перезапускается, сообщение не ушло в Claude: повтори после рестарта")
+    said: list[tuple[PackItem, str]] = []
+    for item in items:  # записи все до первого await: /cancel не застанет половину
+        text = refusal
+        if item.ask_ref is not None:
+            text = _drain_defer_pick(ctx, update, item.text, item.ask_ref, arrived=arrived, rids=item.rids)
+        elif ctx.application.bot_data.get("at_jobs") is not None:
+            try:
+                text = _drain_defer(ctx, update, item.text, voice=item.voice, arrived=arrived, rids=item.rids,
+                                    replaces=[item.carried] if item.carried else ())
+            except Exception:
+                log.exception("drain: queued message not deferred")
+        said.append((item, text))
+    for item, text in said:
+        await _refuse_all(item.msg, item.gathered if text is refusal else (), text)
 
 
 def _drained_unschedule(app: Any, jid: str) -> None:
@@ -2342,7 +2239,7 @@ def _drained_cancel(app: Any, chat_key: str) -> int:
     """/cancel выбрасывает отложенное темы, и ждущее тему, и увезённое."""
     store: SessionStore | None = app.bot_data.get("at_jobs")
     count = 0
-    while store is not None and (found := _drained_find(store, chat_key)) is not None:
+    while store is not None and (found := _drained_find(store, chat_key, picks=True)) is not None:
         jid, payload = found
         store.remove(jid)
         _drained_unschedule(app, jid)
@@ -2371,7 +2268,8 @@ def _inflight_open(app: Any, update: Update, prompt: str, kwargs: dict) -> list[
     if ref is not None:
         rids.append(inflight.add(state_dir, chat_id=chat_id, thread_id=thread_id, **ref))
         return rids
-    if _plain_ask(kwargs) or (kwargs.get("from_callback") and kwargs.get("ask_ref") is not None):
+    if _plain_ask(kwargs) or (kwargs.get("from_callback") and kwargs.get("ask_ref") is not None
+                              and not kwargs.get("deferred")):
         rids.append(inflight.add(state_dir, chat_id=chat_id, thread_id=thread_id,
                                  message_id=getattr(update.message, "message_id", None), prompt=prompt,
                                  kind="ask" if _plain_ask(kwargs) else "button"))
@@ -2417,6 +2315,11 @@ async def _inflight_announce(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 continue
             # Весть обычно дошла: повтор был бы дублем (ревью Codex 05.11.2026).
             log.warning("inflight: notice %s unconfirmed by Telegram, not repeated", rid)
+        if rec.get("kind") == "at":
+            # Отложенный запуск шёл без Ивана: весть в теме он может не увидеть.
+            await _topic_note(app, rec["chat_id"], rec.get("thread_id"), _(
+                "бот упал посреди отложенного запуска («{head}»), повтора не будет, подробности в теме").format(
+                    head=rec.get("head") or "…"), False)
         lost.pop(rid, None)
         inflight.remove(state_dir, rid)
     tries = app.bot_data.get("inflight_tries", 0) + 1
@@ -2483,6 +2386,10 @@ async def _dispatch_to_claude(
             with contextlib.suppress(Exception):
                 await msg.reply_text(text)
             return True
+        if kwargs.get("ask_ref") is not None and not kwargs.get("deferred"):
+            await _refuse_all(msg, (), _drain_defer_pick(ctx, update, prompt_text, kwargs["ask_ref"],
+                                                         arrived=time.time()))
+            return True
         # Явный флаг, а не наличие on_run_start: выполнение задачи тоже
         # его передаёт, а после рестарта само не уходит (проект шага 3, 1.5).
         await _refuse_all(
@@ -2502,7 +2409,6 @@ async def _dispatch_to_claude(
     app.bot_data["active_work"] = app.bot_data.get("active_work", 0) + 1
     # Текст самого сообщения: увезённое после аварии уйдёт из своей записи.
     rids = _inflight_open(app, update, own_text, kwargs)
-    think_marks: list[tuple[str, int]] = []
     warm_after: list[str] = []
     pack_out: list[TurnPack] = []
     # Служебные строки хода для футера (ux2, 01.11.2026): что не ушло футером
@@ -2512,7 +2418,7 @@ async def _dispatch_to_claude(
     preview_token = _NO_PREVIEW_RUN.set(True) if kwargs.get("untrusted") else None
     try:
         return await _dispatch_to_claude_impl(update, ctx, prompt_text, admitted=admitted,
-                                              think_marks=think_marks, warm_after=warm_after,
+                                              warm_after=warm_after,
                                               pack_out=pack_out, turn_notes=turn_notes, rids=rids,
                                               carried=claim[0] if claim is not None else None, **kwargs)
     except BaseException:
@@ -2538,12 +2444,8 @@ async def _dispatch_to_claude(
             try:
                 if not pack.started and not pack.cancelled:
                     # Ход не начался: ранние отказы под замком ответили везущему,
-                    # снятый нажатием проект называется каждому ответу кнопкой, а
-                    # присоединённым говорится, что они не ушли: иначе они
+                    # а присоединённым говорится, что они не ушли: иначе они
                     # пропали бы молча (ревью Codex 29.10, /code-review 31.10).
-                    for ref in pack.picks:
-                        with contextlib.suppress(Exception):
-                            await _dropped_plan_note(update.message, ref)
                     if failed:
                         log.warning("turn pack failed before run chat=%s items=%d", chat_key, len(pack.items))
                     if failed or not pack.deferred:
@@ -2551,8 +2453,7 @@ async def _dispatch_to_claude(
                                 else _("⚠️ сообщение не ушло в Claude, причина в ответе на первое: повтори"))
                         for item in pack.items[1:]:
                             if not any(item is r for r in pack.refused):
-                                with contextlib.suppress(Exception):
-                                    await item.msg.reply_text(note)
+                                await _refuse_all(item.msg, item.gathered, note)
             finally:
                 # И при отмене задачи: иначе присоединённые ждали бы вечно.
                 pack.done.set()
@@ -2561,14 +2462,6 @@ async def _dispatch_to_claude(
             # пинг не упрётся в него (ревью Codex 26.10.2026).
             with contextlib.suppress(Exception):
                 _warm_resume_after(app, warm_key)
-        # Отметка «обдумывание идёт» снимается, когда обработка кончилась вся,
-        # с отправкой ответа; осталась только после аварии бота (ревью Codex 19.10).
-        for tid, rev in think_marks:
-            with contextlib.suppress(OSError, ValueError):
-                with tasks.locked(tasks.registry_dir(app.bot_data["cfg"].state_dir)) as data:
-                    # Своя отметка: следующий ход мог уже поставить свою (ревью Codex 19.10).
-                    if (data.get(tid) or {}).get("think_open") == rev:
-                        data[tid]["think_open"] = None
         app.bot_data["active_work"] -= 1
 
 
@@ -2582,7 +2475,7 @@ async def _send_voice_series(cfg: Config, ctx: ContextTypes.DEFAULT_TYPE, update
     msg = update.message
     chunks, fences = plan_voice_series(reply, cfg.telegram_caption_limit)
     spoken = [voice_text(c)[0] for c in chunks]
-    if not any(s.strip() for s in spoken):
+    if not any(speakable(s) for s in spoken):
         return False
     n_voice = total = 0
     for s in spoken:
@@ -2592,7 +2485,7 @@ async def _send_voice_series(cfg: Config, ctx: ContextTypes.DEFAULT_TYPE, update
             break
         total += len(s)
         n_voice += 1
-    last_voice = max(i for i in range(n_voice) if spoken[i].strip())
+    last_voice = max(i for i in range(n_voice) if speakable(spoken[i]))
     markup = token = None
     if len(chunks) > 1 or fences:
         try:
@@ -2602,7 +2495,10 @@ async def _send_voice_series(cfg: Config, ctx: ContextTypes.DEFAULT_TYPE, update
             log.exception("full text for voice button not saved")
         else:
             markup = buttons.markup([[{"text": _("📄 Полный текст"), "data": f"vtext:{token}"}]])
-    jobs = [asyncio.create_task(synthesize(openai_client, cfg, s)) if s.strip() else None
+    # Голос один на всю серию, включая английские абзацы до первого русского.
+    force_ru = any(re.search("[А-Яа-яЁё]", s) for s in spoken)
+    jobs = [asyncio.create_task(synthesize(openai_client, cfg, s, force_ru=force_ru))
+            if speakable(s) else None
             for s in spoken[:n_voice]]
     sent = 0
     unconfirmed: list[str] = []
@@ -2614,43 +2510,45 @@ async def _send_voice_series(cfg: Config, ctx: ContextTypes.DEFAULT_TYPE, update
                 await send_reply_text(cfg, update, caption)
                 sent = i + 1
                 continue
-            with contextlib.suppress(Exception):
-                await ctx.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE,
-                                               read_timeout=5)
-            try:
-                audio = await jobs[i]
-            except Exception as e:
-                log.exception("TTS failed")
-                quota = quota_exhausted(e)
-                note = (_("⚠️ Озвучки не будет: кончились деньги на OpenAI или достигнут лимит расходов "
-                          "проекта: пополнить или поднять лимит {url} (дальше текстом)").format(url=BILLING_URL)
-                        if quota else _("⚠️ TTS не сработал (пришлю только текст)"))
-                if not sent:
-                    # Текст отправит общая ветка (ревью 12.10.2026).
-                    await msg.reply_text(note)
-                    return False
-                if quota:
-                    # О балансе и посреди серии: иначе Иван не узнает, почему
-                    # голос оборвался. Сбой записки не отнимает остаток текста.
-                    with contextlib.suppress(Exception):
-                        await msg.reply_text(note)
-                break
-            try:
-                await send_voice_caption(msg, audio, caption,
-                                         reply_markup=markup if i == last_voice else None)
-            except Exception as e:
-                if is_unconfirmed(e):
-                    # Голосовое обычно приходит позже: текст стал бы дублем,
-                    # весь ответ остаётся под кнопкой в записке после серии.
-                    log.warning("voice reply unconfirmed part=%d/%d", i + 1, n_voice)
-                    unconfirmed.append(f"{i + 1}/{n_voice}")
-                else:
-                    # Сбой отправки голоса (таймаут загрузки, запрет голосовых) не
-                    # теряет ответ: недоставленное уходит текстом (ревью 12.10.2026).
-                    log.exception("voice reply send failed")
+            # «Записывает голосовое» перед каждым куском и всё время, пока
+            # ждём синтез и отправку, а не первые 5 с: при медленной озвучке
+            # чат не выглядит пустым (решение Ивана 02.12.2026). Срок
+            # ожидания синтеза в voice.synthesize.
+            async with _typing_indicator(ctx.bot, chat_id, ChatAction.RECORD_VOICE):
+                try:
+                    audio = await jobs[i]
+                except Exception as e:
+                    log.exception("TTS failed")
+                    quota = quota_exhausted(e)
+                    note = (_("⚠️ Озвучки не будет: кончились деньги на OpenAI или достигнут лимит расходов "
+                              "проекта: пополнить или поднять лимит {url} (дальше текстом)").format(url=BILLING_URL)
+                            if quota else _("⚠️ TTS не сработал (пришлю только текст)"))
                     if not sent:
+                        # Текст отправит общая ветка (ревью 12.10.2026).
+                        await msg.reply_text(note)
                         return False
+                    if quota:
+                        # О балансе и посреди серии: иначе Иван не узнает, почему
+                        # голос оборвался. Сбой записки не отнимает остаток текста.
+                        with contextlib.suppress(Exception):
+                            await msg.reply_text(note)
                     break
+                try:
+                    await send_voice_caption(msg, audio, caption,
+                                             reply_markup=markup if i == last_voice else None)
+                except Exception as e:
+                    if is_unconfirmed(e):
+                        # Голосовое обычно приходит позже: текст стал бы дублем,
+                        # весь ответ остаётся под кнопкой в записке после серии.
+                        log.warning("voice reply unconfirmed part=%d/%d", i + 1, n_voice)
+                        unconfirmed.append(f"{i + 1}/{n_voice}")
+                    else:
+                        # Сбой отправки голоса (таймаут загрузки, запрет голосовых) не
+                        # теряет ответ: недоставленное уходит текстом (ревью 12.10.2026).
+                        log.exception("voice reply send failed")
+                        if not sent:
+                            return False
+                        break
             sent = i + 1
     finally:
         live = [job for job in jobs if job is not None]
@@ -2687,19 +2585,13 @@ async def _send_voice_series(cfg: Config, ctx: ContextTypes.DEFAULT_TYPE, update
     return True
 
 
-def _later_refusal(*, untrusted: bool, task: dict | None, deal: dict | None, workshop: bool,
-                   plan: bool, gpt: bool, error: bool) -> str:
+def _later_refusal(*, untrusted: bool, workshop: bool,
+                   gpt: bool, error: bool) -> str:
     """Почему маркер <<LATER:...>> здесь не ставится; пусто, если ставится."""
     if untrusted:
         return _("ран по чужому тексту (untrusted)")
-    if task is not None:
-        return _("в теме задачи не работает")
-    if deal is not None:
-        return _("в ходе дела не работает")
     if workshop:
         return _("в фоновой теме (мастерская, отклики) не работает")
-    if plan:
-        return _("на этапе /plan не работает")
     if gpt:
         return _("ответ GPT, а не claude")
     if error:
@@ -2712,24 +2604,17 @@ async def _dispatch_to_claude_impl(
     send_voice_reply: bool, permission_mode: str = "bypassPermissions",
     unattended: bool = False, from_callback: bool = False, fresh: bool | Callable[[], bool] = False,
     untrusted: bool = False, expect_epoch: int | None = None,
-    expect_plan: int | None = None,
     on_run_start: Callable[[], None] | None = None,
-    reply_sink: list | None = None,
-    reply_sent: list | None = None,
-    think_marks: list,
     warm_after: list,
     admitted: bool = False,
     deferred: bool = False,
     gathered: tuple = (),
-    allow_codex_fallback: bool = True,
-    exec_task: dict | None = None,
     unexited: list | None = None,
     limit_retry: int = 0,
     still_wanted: Callable[[], bool] | None = None,
     prestart_sink: list | None = None,
     event_ref: dict | None = None,
     ask_ref: dict | None = None,
-    deal: dict | None = None,
     pack_out: list,
     turn_notes: list[str],
     rids: list[str | None],
@@ -2740,31 +2625,20 @@ async def _dispatch_to_claude_impl(
     at_jid: str | None = None,
     live: bool = True,
 ) -> bool | None:
-    """unattended=True — запуск без человека за клавиатурой (/at, /event, /plan-режим):
+    """unattended=True — запуск без человека за клавиатурой (/at, /event):
     ручной триггер «gpt:» игнорируется (Codex не проходит через approve-hook и
     в ручном режиме получает workspace-write).
     untrusted=True: ран по чужому тексту (/event untrusted), только чтение и
     ответ текстом (claude_runner.UNTRUSTED_ASK_TOOLS), без codex-фоллбэка
     и без отправки файлов по SEND_FILE.
-    expect_epoch: эпоха сессии, под которую сочинён промпт (кнопка вопроса или
-    плана); сменилась, пока он ждал замка темы, и промпт не уходит.
-    expect_plan: поколение плана для кнопки карточки плана, сверяется там же
-    (ревью 11.10.2026).
+    expect_epoch: эпоха сессии, под которую сочинён промпт (кнопка вопроса);
+    сменилась, пока он ждал замка темы, и промпт не уходит.
     on_run_start: зовётся под замком темы из run_claude, когда процесс claude
-    создан, до подачи промпта (/at снимает по нему запись с диска, выполнение
-    задачи ставит exec_started; ревью Codex 14.10).
-    reply_sink: сюда кладётся (ответ, снимок плана, без ошибки) после рана;
-    так выполнение задачи забирает итог своего рана. reply_sent: сюда True,
-    когда ответ ушёл в чат (без него выполнение шлёт итог в тему само).
+    создан, до подачи промпта (/at снимает по нему запись с диска; ревью
+    Codex 14.10).
     deferred: запрос /at, его запись на диске уйдёт после рестарта сама (от
     этого зависит текст отказа при остановке).
-    allow_codex_fallback=False: при недоступности claude ответ не уходит в
-    GPT (выполнение одобренного плана, проект шага 3, 1.8).
-    exec_task: одобрение, чей план выполняется (tasks.exec_ref); под замком
-    темы задача должна выполнять именно его, иначе ран не уходит (ревью 14.10,
-    ревью Codex 14.10).
-    unexited: сюда процессы рана, не вышедшие и после SIGKILL (run_claude);
-    выполнение задачи держит по ним проект до выхода (ревью Codex 14.10).
+    unexited: сюда процессы рана, не вышедшие и после SIGKILL (run_claude).
     prestart_sink: сюда RunPrestart этого рана, когда он заведён (👍,
     tg_quick._like_turn): снятие 👍 отменяет только свой ран, а не тот, что
     взял тему следом.
@@ -2776,10 +2650,6 @@ async def _dispatch_to_claude_impl(
     называет вопрос и ответ.
     warm_after: сюда ключ чата после рана по чужому тексту; прогрев темы
     _dispatch_to_claude назначает, когда замок уже отпущен.
-    deal: ход дела (опыт В1, _deal_turn): id, sid дела или точка вопроса
-    fork_at, ярлык head. Ран идёт в сессии дела (deal_sessions), как ран по
-    чужому тексту в своей: сессию темы не трогает; без GPT и переноса в /at;
-    ответ текстом с ярлыком на каждом куске. Сюда же fork_failed.
     pack_out: сюда пачка хода, которую везёт этот запрос (TurnPack);
     _dispatch_to_claude отпускает её присоединённых в конце.
     rids: записи state/inflight.json этого запроса (_drain_defer).
@@ -2803,11 +2673,11 @@ async def _dispatch_to_claude_impl(
     stop_mark: RunStop | None = None  # отметка «снял Иван» этого рана
     # Обычное сообщение Ивана (как _plain_ask у _dispatch_to_claude).
     plain_here = (
-        not unattended and not untrusted and deal is None and exec_task is None
-        and on_run_start is None and reply_sink is None and reply_sent is None and not deferred
-        and fresh is False and expect_epoch is None and expect_plan is None and event_ref is None
+        not unattended and not untrusted
+        and on_run_start is None and not deferred
+        and fresh is False and expect_epoch is None and event_ref is None
         and not limit_retry and still_wanted is None and ask_ref is None
-        and permission_mode == "bypassPermissions" and allow_codex_fallback
+        and permission_mode == "bypassPermissions"
     )
     # Перенос лимитом в /at сохраняет пометку проверки агента: по ней считаются
     # шаги без слова Ивана и текст проверки (с 04.11.2026 права те же, что
@@ -2833,24 +2703,22 @@ async def _dispatch_to_claude_impl(
     forced_codex = (
         not unattended
         and not from_callback
-        # В деле «gpt:» остаётся текстом: ход дела идёт только в его сессии.
-        and deal is None
         and bool(cfg.codex_bin)
         and prompt_text.lstrip().lower().startswith(prefix.lower())
     )
 
     lock = _chat_lock(ctx, chat_key)
     # В пачку хода идут только текст Ивана и ответ кнопкой в обычном режиме:
-    # у остальных свои сверки и права под замком (план, задача, дело, событие,
-    # чужой текст, «gpt:»), они ждут замка каждый сам.
+    # у остальных свои сверки и права под замком (событие, чужой текст,
+    # «gpt:»), они ждут замка каждый сам.
     joinable = (
-        # live: обдумывание задачи (live=False) в пачку живого сообщения не
-        # вливается, иначе получило бы его пометку live_sids (этап 1 защит).
-        live and not unattended and not untrusted and not forced_codex and deal is None
-        and exec_task is None and still_wanted is None and on_run_start is None
-        and reply_sink is None and reply_sent is None and not deferred and fresh is False
-        and expect_plan is None and event_ref is None and not limit_retry
-        and permission_mode == "bypassPermissions" and allow_codex_fallback
+        # live: ход не по живому сообщению (live=False) в пачку живого не
+        # вливается, иначе получил бы его пометку live_sids (этап 1 защит).
+        live and not unattended and not untrusted and not forced_codex
+        and still_wanted is None and on_run_start is None
+        and not deferred and fresh is False
+        and event_ref is None and not limit_retry
+        and permission_mode == "bypassPermissions"
         and (not from_callback or ask_ref is not None)
     )
     pack: TurnPack | None = None
@@ -2860,7 +2728,7 @@ async def _dispatch_to_claude_impl(
         packs = _turn_packs(ctx)
         item = PackItem(prompt_text, msg, voice=send_voice_reply, ask_ref=ask_ref,
                         expect_epoch=expect_epoch if ask_ref is not None else None, admitted=admitted,
-                        carried=carried, rids=rids)
+                        carried=carried, rids=rids, gathered=gathered)
         open_pack = packs.get(chat_key)
         if open_pack is not None and not open_pack.taken:
             # Тема занята, пачку уже везут: дописаться и ждать её хода. Без
@@ -2876,16 +2744,14 @@ async def _dispatch_to_claude_impl(
     notice = None
     # Только на текст Ивана: кнопки и фоновые пробуждения ждут молча (проект
     # Домового 22.10.2026, 1.7: 14 сообщений бота на одно своё).
-    if lock.locked() and not from_callback and not (unattended and permission_mode != "plan"):
+    if lock.locked() and not from_callback and not unattended:
         # Иначе сообщение «пропадает» на минуты: висит в FIFO-очереди замка
         # без какого-либо отклика и внезапно выполняется потом.
         notice = ctx.application.create_task(_busy_notice(msg))
     if unexited is None:
         unexited = []
-    think_rev: int | None = None
-    # Фоновый ран (/at, /event с wake) отличается от /plan: тот тоже идёт с
-    # unattended, но его зовёт Иван и режим plan задан сразу (ревью Codex 16.10).
-    background = unattended and permission_mode != "plan"
+    # Фоновый ран: /at, /event с wake, кнопки фонового рана.
+    background = unattended
     long_wait = (_wait_note(ctx, chat_key, msg, pack)
                  if notice is not None and chat_key == str(getattr(cfg, "primary_chat_id", "")) else None)
     async with _typing_indicator(ctx.bot, chat_id), _counted_lock(ctx, cfg, chat_key, lock, prompt_text, long_wait):
@@ -2928,6 +2794,18 @@ async def _dispatch_to_claude_impl(
             own_picks = {ask_ref["queued"]} if ask_ref and ask_ref.get("queued") else set()
         for piece_text in ([i.text for i in pack.items] if pack is not None else [prompt_text]):
             _pending_text_taken(ctx, chat_key, piece_text)
+        restarting = ctx.application.bot_data.get("stopping") or (
+            ctx.application.bot_data.get("draining") and not admitted)
+        if restarting and not deferred and (
+                ask_ref is not None or (pack is not None and (pack.picks or pack.refused))):
+            # Среди ждавшего замка ответ кнопкой (или он один). Отвергнутым
+            # сверкой сессии отказ уже дан (_pack_prompt).
+            queued = [PackItem(prompt_text, msg, ask_ref=ask_ref, rids=rids)]
+            if pack is not None:
+                pack.deferred = True  # каждому сказано здесь
+                queued = [i for i in pack.items if not any(i is r for r in pack.refused)]
+            await _drain_queued(ctx, update, queued, arrived=arrived_at)
+            return True
         if (ctx.application.bot_data.get("draining") and not admitted
                 and not ctx.application.bot_data.get("stopping") and plain_here
                 and not from_callback and ctx.application.bot_data.get("at_jobs") is not None):
@@ -2944,8 +2822,7 @@ async def _dispatch_to_claude_impl(
             with contextlib.suppress(Exception):
                 await msg.reply_text(text)
             return True
-        if ctx.application.bot_data.get("stopping") or (
-                ctx.application.bot_data.get("draining") and not admitted):
+        if restarting:
             # Бот останавливается или ждёт перезапуска по заявке (restart.py):
             # ран, стартовавший сейчас, оборвал бы рестарт,
             # а stop() ждал бы его (ревью 12.10.2026). Запись /at (deferred)
@@ -2961,13 +2838,13 @@ async def _dispatch_to_claude_impl(
             # отклик отправлен): холостой ран не нужен (разбор 22.10.2026).
             log.info("request skipped under lock: no longer wanted chat=%s", chat_key)
             return
-        task = _task_for(cfg, chat_id, thread_id, ctx)
         if expect_epoch is not None and _session_will_change(ctx, cfg, chat_key, expect_epoch):
             # Кнопка сменившейся сессии отвергается до лимита и до любых
             # изменений: отказ называет вопрос, а не лимит (проект шага 1, 2.2).
             # Поздняя сверка ниже остаётся: /reset force эпоху меняет без замка.
             await msg.reply_text(_ask_pick_refusal(ask_ref) if ask_ref is not None else
                                  _("⚠️ сессия темы сменилась, ответ в новую сессию не отправлен"))
+            await _refuse_gathered(gathered)
             return
         moved: list[bool] = []
 
@@ -2981,62 +2858,31 @@ async def _dispatch_to_claude_impl(
             held = not forced_codex and await _limit_hold(
                 ctx, cfg, msg, chat_key, chat_id, thread_id, prompt_text,
                 unattended=unattended, untrusted=untrusted,
-                movable=_limit_movable(task, exec_task, from_callback, permission_mode) and deal is None,
+                movable=_limit_movable(from_callback),
                 limit_retry=limit_retry, event_ref=limit_ref, on_moved=limit_moved,
                 # Повтор и снятие везущих запрос записей одной записью файла.
-                replaces=(*carried_jids, *((at_jid,) if at_jid else ())))
+                replaces=(*carried_jids, *((at_jid,) if at_jid else ())),
+                picks=pack.picks if pack is not None else [ask_ref] if ask_ref is not None else ())
         except Exception:
             # Учёт лимита вспомогательный: его сбой не останавливает сообщение.
             log.exception("limit: reserve check failed chat=%s", chat_key)
             held = False
+        if held and unattended and at_jid:
+            # Отложенный запуск (/at, «позже», повтор после лимита) в обычной
+            # теме: о событии говорит _event_wake, об этом больше некому.
+            await _topic_note(ctx.application, chat_id, thread_id,
+                              _("отложенный запуск упёрся в лимит: перенесён или пропущен, подробности в теме"),
+                              _SILENT_RUN.get())
         if held:
             if pack is not None:
                 pack.deferred = bool(moved)
-            await _dropped_plan_note(msg, ask_ref)
-            return
-        if task is not None and task.get("status") not in tasks.OPEN_STATUSES:
-            # Запрос ждал замка, а задачу тем временем закрыли (ревью Codex 13.10).
-            with contextlib.suppress(Exception):
-                await msg.reply_text(_("⚠️ задача закрыта, запрос не ушёл в Claude"))
-            return
-        if exec_task is not None and not tasks.exec_current(task, exec_task):
-            # Выполнение ещё не дошло до замка темы, а одобрение сменилось
-            # (рестарт вернул задачу в очередь, новое одобрение): ран не
-            # уходит и сессию обдумывания не сбрасывает (ревью Codex 14.10).
-            log.info("task exec %s skipped: task is %s", exec_task["id"], task.get("status") if task else None)
+            if not moved:
+                await _refuse_gathered(gathered)
             return
         login_manager = ctx.application.bot_data.get("login_manager")
         if login_manager is not None and login_manager.session is not None:
-            # До хода в теме задачи: отказ не снимает проект (проект шага 1, 2.2).
             await _say(ctx, chat_key, msg, _("Идёт восстановление входа. Повтори запрос после его завершения."))
-            await _dropped_plan_note(msg, ask_ref)
             return
-        if task is not None and exec_task is None:
-            # В теме задачи всё, кроме выполнения одобренного проекта, идёт
-            # обдумыванием (переделка 16.10.2026). С 04.11.2026 без замка
-            # «только чтение» (решение Ивана): обычный режим, правило «сначала
-            # обдумай, крупное предложи проектом и жди «Делай»» в промте темы.
-            # Фоновый ран в теме задачи остаётся в режиме plan CLI (ниже).
-            forced_codex = False
-            if expect_epoch is not None and _session_epoch(ctx, chat_key) != expect_epoch:
-                # Кнопка прежней сессии: отказ ниже, проект и очередь задачи
-                # не трогаются (ревью /2mind 25.10.2026).
-                pass
-            elif task.get("id") and not background:
-                # Ход Ивана (сообщение, команда, /plan, кнопка вопроса, первое
-                # обдумывание): прежний проект, очередь и не начатое одобрение
-                # снимаются; ответ может стать проектом под «Делай», если Иван
-                # ничего не напишет, пока он пишется (tasks.turn, propose).
-                think_rev, moved = _task_turn(cfg, task)
-                if moved is not None:
-                    ctx.application.create_task(_task_card(ctx, moved))
-                if think_rev is not None and tasks.DO_MARK not in prompt_text:
-                    prompt_text = f"{prompt_text}\n\n{tasks.think_note()}"
-        if task is not None and unattended:
-            # Фоновый ран (/event с wake, /at) в теме задачи: человека нет. Режим
-            # plan CLI (Write и Edit он не выполняет) и без fresh: сессия задачи
-            # не обрывается чужим запросом (проект шага 3, 1.8).
-            permission_mode, forced_codex, fresh = "plan", False, False
         agent_context = _persona_for(ctx, cfg, chat_key)
         memory_scope_hint = _memory_scope_hint(ctx, cfg, chat_key)
         # Эпоха сессии, которую продолжит ран: для карточки вопроса из его
@@ -3045,9 +2891,6 @@ async def _dispatch_to_claude_impl(
         run_epoch = _session_epoch(ctx, chat_key)
         model_note = ""
         codex_fallback = False
-        claude_texts: tuple[str, ...] = ()
-        plan_snapshot: dict | None = None
-        task_cost = None
         if any(jid not in at_store.data for jid in carried_jids):
             # /cancel снял увезённое, пока ран шёл к старту, и уже ответил.
             return None
@@ -3059,13 +2902,21 @@ async def _dispatch_to_claude_impl(
             _drained_started(ctx.application, update, carried_jids, rids)
             if on_run_start is not None:
                 on_run_start()  # отложенное `gpt:` после аварии не повторяется
-            result: ClaudeResult = await _codex_as_claude_result(
-                cfg, codex_prompt, header="🧠 GPT (codex)",
-                agent_context=agent_context,
-                chat_key=chat_key, process_registry=procs,
-                # Ручной запрос к GPT тоже гаснет при остановке бота (ревью 11.10.2026).
-                should_stop=lambda: bool(ctx.application.bot_data.get("stopping")),
-                unexited=unexited)
+            # Отметка «снял Иван», как у рана Claude: после «стоп» ошибка
+            # погашенного Codex в чат не идёт (ревью 09.12.2026).
+            stop_mark = RunStop()
+            _run_stops(ctx)[chat_key] = stop_mark
+            try:
+                result: ClaudeResult = await _codex_as_claude_result(
+                    cfg, codex_prompt, header="🧠 GPT (codex)",
+                    agent_context=agent_context,
+                    chat_key=chat_key, process_registry=procs,
+                    # Ручной запрос к GPT тоже гаснет при остановке бота (ревью 11.10.2026).
+                    should_stop=lambda: bool(ctx.application.bot_data.get("stopping")),
+                    unexited=unexited)
+            finally:
+                if _run_stops(ctx).get(chat_key) is stop_mark:
+                    _run_stops(ctx).pop(chat_key, None)
         else:
             # Idle-TTL: если в теме давно не писали — стартуем свежую сессию вместо
             # --resume (не тащим всю историю в холодный prompt-cache). Скоуп проекта
@@ -3074,23 +2925,10 @@ async def _dispatch_to_claude_impl(
             # каждый раз свежей: в переписку темы чужой текст не попадает, и
             # сессию темы, её эпоху и модель он не трогает (проект шага 1, 2.5).
             foreign: SessionStore | None = ctx.application.bot_data.get("foreign_sessions") if untrusted else None
-            # Ход дела тоже не в сессии темы: своя сессия дела (опыт В1).
-            deal_store: SessionStore | None = (ctx.application.bot_data.get("deal_sessions")
-                                               if deal is not None and not untrusted else None)
-            if deal is not None and deal_store is None:
-                log.error("deal %s: no deal_sessions store, turn refused", deal.get("id"))
-                await msg.reply_text(_("⚠️ дело не запущено: нет хранилища сессий дел, смотри журнал бота"))
-                return
-            side = foreign if foreign is not None else deal_store
+            side = foreign
             run_store = side if side is not None else store
             if foreign is not None:
                 foreign.remove(chat_key)
-            if deal_store is not None:
-                # Сессия именно этого дела; остаток другого затирается.
-                if deal.get("sid"):
-                    deal_store.set(chat_key, deal["sid"])
-                else:
-                    deal_store.remove(chat_key)
             if side is None and (fresh() if callable(fresh) else fresh):
                 # Свежая сессия по просьбе отправителя события (/event fresh):
                 # строго внутри замка чата, иначе параллельный ран вернул бы
@@ -3102,9 +2940,8 @@ async def _dispatch_to_claude_impl(
                 _bump_session_epoch(ctx, chat_key)
                 log.info("fresh session by request chat=%s", chat_key)
             if unattended and not untrusted:
-                # Фоновый ран (/event wake, /at, кнопки фонового рана, /plan) не
-                # продолжает сессию, где был чужой текст: с 04.11.2026 хук не
-                # ограничивает и режим plan. Сообщения человека продолжают.
+                # Фоновый ран (/event wake, /at, кнопки фонового рана) не
+                # продолжает сессию, где был чужой текст. Сообщения человека продолжают.
                 _drop_untrusted_session(ctx, store, chat_key)
             if side is None and cfg.session_idle_ttl_sec > 0 and store.get(chat_key):
                 last = store.last_used(chat_key)
@@ -3132,16 +2969,7 @@ async def _dispatch_to_claude_impl(
                 await msg.reply_text(_ask_pick_refusal(ask_ref) if ask_ref is not None else
                                      _("⚠️ сессия темы сменилась, ответ в новую сессию не отправлен"))
                 return
-            if expect_plan is not None and _plan_generation(ctx, chat_key) != expect_plan:
-                # Пока кнопка ждала замка, в теме начался новый /plan: одобрение
-                # старого плана выполнило бы новый (ревью 11.10.2026).
-                await msg.reply_text(_("⚠️ в теме начат новый /plan, решение по прежнему плану не отправлено"))
-                return
-            if permission_mode == "plan" and side is None:
-                # Новый план гасит карточки прежних (ревью 11.10.2026).
-                _bump_plan_generation(ctx, chat_key)
 
-            exec_run_sids: list[str] = []
 
             run_sid: list[str] = []
 
@@ -3151,16 +2979,10 @@ async def _dispatch_to_claude_impl(
                     # Весть об аварии найдёт следы рана в журнале по сессии.
                     inflight.note_sid(cfg.state_dir, rids, sid)
                 # До запуска процесса: метка чужого текста переживает отмену,
-                # таймаут и аварийный рестарт посреди рана; скоуп сессии нужен
-                # /resume (ревью 12.10.2026).
+                # таймаут и аварийный рестарт посреди рана.
                 if untrusted:
                     _mark_untrusted_session(ctx, chat_key, sid)
-                if exec_task is not None:
-                    # Ран выполнения задачи: метка нужна автоаппруву (approval,
-                    # allow:task-exec) и снимается по своим sid после рана.
-                    ctx.application.bot_data.setdefault("task_exec_sids", set()).add(sid)
-                    exec_run_sids.append(sid)
-                _note_session_scope(ctx, sid, memory_scope_hint)
+                _touch_untrusted_mark(ctx, sid)
 
             if side is None:
                 # Выбор модели «до конца сессии» относится к сессии темы.
@@ -3169,11 +2991,6 @@ async def _dispatch_to_claude_impl(
             # же (смена модели, effort или скоупа переписала бы кэш).
             warm_sig = (_warm_signature(ctx, cfg, chat_key)
                         if chat_key in getattr(cfg, "warm_chats", frozenset()) else ())
-            if permission_mode == "plan" and side is None:
-                # Ран plan идёт с другим набором инструментов, но продолжает
-                # сессию: прежняя отметка устарела. Снять до рана, чтобы и
-                # исключение посреди него её не оставило (ревью Codex 19.10).
-                _warm_forget(ctx.application, chat_key)
             model_note = _model_footer_note(ctx, cfg, chat_key)
             # getattr: в тестах cfg без этих полей, сторож там выключен.
             status = _RunStatus(
@@ -3187,20 +3004,12 @@ async def _dispatch_to_claude_impl(
                 # Фоновая тема заглушена: тревога тишины с «Прервать» в личку.
                 status.alarm_target = (cfg.primary_chat_id, None)
             status.start()
-            if think_rev is not None:
-                # Отметка «обдумывание идёт»: снимает конец обработки
-                # (_dispatch_to_claude), оставшуюся после аварии бота находит
-                # старт (разбор 19.10.2026: оборванное обдумывание молчало 7,5 часа).
-                with contextlib.suppress(OSError, ValueError):
-                    if _task_update(cfg, task["id"], think_open=think_rev) is not None:
-                        think_marks.append((task["id"], think_rev))
             run_epoch = _session_epoch(ctx, chat_key)  # после сбросов выше
             foreign_running: dict[str, Any] = ctx.application.bot_data.setdefault("foreign_running", {})
             if side is not None:
                 # До процесса: «!»-поправка узнаёт по метке, что убивает ран
-                # сторожа или дела, и его sid в сессию темы не кладёт (проект
-                # шага 1, 2.5). Значение для /status: чей это ран.
-                foreign_running[chat_key] = f"deal:{deal['id']}" if deal_store is not None else True
+                # сторожа, и его sid в сессию темы не кладёт (проект шага 1, 2.5).
+                foreign_running[chat_key] = True
             if pack is not None:
                 if pack.cancelled:
                     return None
@@ -3238,34 +3047,11 @@ async def _dispatch_to_claude_impl(
                     prestart_sink.append(prestart)
             stop_mark = RunStop()
             _run_stops(ctx)[chat_key] = stop_mark
-            notes_taken: list[tuple[str, float, str]] = []
-            if (side is None and not unattended and permission_mode != "plan" and task is None
-                    and getattr(cfg, "state_dir", None) is not None and deals.deals_dir(cfg.state_dir).is_dir()):
-                # Итоги дел утреннего плана: только в человеческий ход главной
-                # сессии; снимаются стартом этого рана, отказ до старта их не
-                # теряет (проект В1, 2.7).
-                notes_taken = deals.pending_notes(deals.load(deals.deals_dir(cfg.state_dir)), chat_id, thread_id)
-                if notes_taken:
-                    # В ограждении: имя заказчика в итоге дела иначе закрепило бы
-                    # память свежей сессии за ним (роутер Свода ограждённое не считает).
-                    prompt_text = _("[Тем временем в делах утреннего плана:\n{lines}\n]\n\n").format(
-                        lines=tasks.fence("\n".join(f"- {t}" for _d, _a, t in notes_taken))) + prompt_text
-
-                    def run_start_cb() -> None:
-                        if on_run_start is not None:
-                            on_run_start()
-                        # Отменённый до старта ран итогов не увидит: они ждут следующего.
-                        if (prestart is not None and prestart.cancelled) or (pack is not None and pack.cancelled):
-                            return
-                        with contextlib.suppress(OSError, ValueError):
-                            with deals.locked(deals.deals_dir(cfg.state_dir)) as data:
-                                deals.drop_notes(data, notes_taken)
             reacted = reaction_notes(ctx, chat_id) if (
-                side is None and not unattended and not untrusted and task is None and thread_id is None
-                and permission_mode != "plan") else {}
+                side is None and not unattended and not untrusted and thread_id is None) else {}
             if reacted:
                 # Реакции Ивана уходят этим ходом и снимаются его стартом, отказ
-                # до старта их не теряет (как итоги дел выше).
+                # до старта их не теряет.
                 prompt_text = reaction_note_text(reacted) + prompt_text
                 reacted_base = run_start_cb
 
@@ -3316,9 +3102,9 @@ async def _dispatch_to_claude_impl(
                     hook_settings=cfg.hook_settings_path,
                     persona=agent_context,
                     memory_scope_hint=memory_scope_hint,
-                    # Сообщение Ивана для строки итога задачи из этого рана
-                    # (task_new). У пробуждения, /at и ответа кнопкой своего
-                    # сообщения Ивана нет (ревью Codex 19.10).
+                    # Сообщение Ивана, на которое отвечает ран (otklik). У
+                    # пробуждения, /at и ответа кнопкой своего сообщения Ивана
+                    # нет (ревью Codex 19.10).
                     ask_id=None if unattended or from_callback else (getattr(msg, "message_id", 0) or None),
                     effort=_effort_for(ctx, cfg, chat_key),
                     model=_model_for(ctx, cfg, chat_key),
@@ -3349,10 +3135,10 @@ async def _dispatch_to_claude_impl(
                     ),
                     # Ран, начатый Иваном сейчас: необратимое у заказчика без
                     # карточки. Отложенное на диске (/at, отклик по таймеру,
-                    # перенос на перезапуск) им не считается, кроме хода дела.
+                    # перенос на перезапуск) им не считается.
                     live_sids=(
                         ctx.application.bot_data.setdefault("live_sids", set())
-                        if live and not unattended and not untrusted and (not deferred or deal is not None)
+                        if live and not unattended and not untrusted and not deferred
                         else None
                     ),
                     show_chat_key=str(cfg.primary_chat_id) if _is_background(cfg, chat_key) else "",
@@ -3362,9 +3148,6 @@ async def _dispatch_to_claude_impl(
                     # Пачку, снятую /cancel до создания процесса, тоже снял Иван.
                     user_stopped=lambda: stop_mark.stopped or (pack is not None and pack.cancelled),
                     unexited=unexited,
-                    fork_at=deal.get("fork_at") if deal is not None else None,
-                    fresh_retry=deal is None,
-                    deal_id=deal["id"] if deal is not None else "",
                 )
             except Exception:
                 log.exception("claude run failed")
@@ -3372,7 +3155,13 @@ async def _dispatch_to_claude_impl(
                     # До ответа в тему: её сбой пересылку не съест.
                     await _workshop_forward(ctx, cfg, chat_key, thread_id,
                                             _("внутренняя ошибка рана, смотри журнал бота"), True)
-                await msg.reply_text(_("⚠️ внутренняя ошибка — смотри логи бота"))
+                elif background:
+                    await _topic_note(ctx.application, chat_id, thread_id,
+                                      _("фоновый запуск упал: внутренняя ошибка рана, смотри журнал бота"), False)
+                if event_ref is not None:
+                    # Для _event_wake: о сбое уже сказано, строка «не запустилось» лишняя.
+                    event_ref["crashed"] = True
+                await msg.reply_text(_("⚠️ внутренняя ошибка, смотри журнал бота"))
                 return
             finally:
                 if notes_bucket is not None:
@@ -3381,9 +3170,6 @@ async def _dispatch_to_claude_impl(
                     turn_notes.extend(format_run_notes(notes_bucket))
                 if prestart is not None and prestarts.get(chat_key) is prestart:
                     prestarts.pop(chat_key, None)
-                if stop_mark is not None and _run_stops(ctx).get(chat_key) is stop_mark:
-                    # Отметку читает конец этого рана ниже, уже без замка.
-                    _run_stops(ctx).pop(chat_key, None)
                 if side is not None:
                     # Первым делом: отмена на await ниже не оставит метку навсегда.
                     foreign_running.pop(chat_key, None)
@@ -3395,10 +3181,6 @@ async def _dispatch_to_claude_impl(
                 # Под замком темы: следующий ран этого чата не начался, его
                 # попытки отправки откликов мертвы (ревью Codex 22.10.2026).
                 # До finish: отмена на его await не пропустит закрытие.
-                # Снимается по своим sid, а не по текущей сессии темы, и до
-                # await ниже: отмена не оставит метку навсегда (ревью Codex 04.11.2026).
-                for run_sid in exec_run_sids:
-                    ctx.application.bot_data.setdefault("task_exec_sids", set()).discard(run_sid)
                 await _otklik_close_attempts(ctx, cfg, chat_key)
                 await status.finish()
                 if untrusted:
@@ -3406,44 +3188,26 @@ async def _dispatch_to_claude_impl(
                     _mark_untrusted_session(ctx, chat_key, run_store.get(chat_key))
             _keep_failed_session(ctx, chat_key, result, store,
                                  own=side is None and not untrusted, epoch=run_epoch)
-            if deal is not None:
-                # Сессия дела в его запись ещё под замком темы: следующий ран
-                # этого чата deal_sessions уже перепишет (проект В1, 2.5).
-                deal_sid = deal_store.get(chat_key)
-                if deal_sid:
-                    deal["sid"] = deal_sid
-                    _deal_update(ctx.application, deal["id"], lambda d: d.update(sid=deal_sid))
-                if result.fork_failed:
-                    # Точки вопроса нет: ответ уйдёт по-старому (_deal_turn).
-                    deal["fork_failed"] = True
-                    return
-            if side is None and permission_mode != "plan":
+            if side is None:
                 _warm_after_run(ctx, cfg, chat_key, result, warm_sig)
-            # Расход задачи сразу после рана, до запасного пути через GPT: его
-            # ответ заменит результат, и сумма Claude пропала бы (проект шага 3, 1.6).
-            task_cost = _task_add_cost(cfg, task, result)
             _cost_day_add(ctx, result.cost_usd)
-            if exec_task is not None:
-                # Итог выполнения в реестр под замком темы: сообщение Ивана,
-                # пришедшее следом, видит уже done или failed и снова идёт
-                # обдумыванием с проектом (ревью Codex 16.10).
-                _task_exec_finish(cfg, exec_task, result, bool(ctx.application.bot_data.get("stopping")))
             if result.auth_error == "claude":
                 await _offer_login(update, ctx, "claude")
             # Ран снял Иван: его ответ не уходит в GPT ни по лимиту, ни по сбою
             # (итог-ошибка с кодом 0 у рана, снятого после выхода claude).
             stopped_by_ivan = (stop_mark is not None and stop_mark.stopped) or (pack is not None and pack.cancelled)
-            if (result.is_error and result.limit_hit and allow_codex_fallback
+            if (result.is_error and result.limit_hit
                     and not stopped_by_ivan
                     and not ctx.application.bot_data.get("stopping")):
                 # Исчерпана подписка: до общего перехода на Codex. Codex только
                 # разговаривает и только на сообщение Ивана, остальное ждёт
                 # сброса (решения Ивана 20.10.2026, ревью Codex).
-                result, codex_fallback, claude_texts = await _limit_handle(
+                result, codex_fallback, _texts = await _limit_handle(
                     ctx, cfg, result, chat_key, chat_id, thread_id, prompt_text,
                     unattended=unattended, untrusted=untrusted, limit_retry=limit_retry,
-                    movable=_limit_movable(task, exec_task, from_callback, permission_mode) and deal is None,
-                    agent_context=agent_context, procs=procs, unexited=unexited, event_ref=limit_ref)
+                    movable=_limit_movable(from_callback),
+                    agent_context=agent_context, procs=procs, unexited=unexited, event_ref=limit_ref,
+                    user_stopped=lambda: stop_mark.stopped)
             # Авто-фоллбэк: claude недоступен (401/429/5xx) — отвечаем через codex.
             elif (
                 result.is_error
@@ -3454,7 +3218,6 @@ async def _dispatch_to_claude_impl(
                 and not ctx.application.bot_data.get("stopping")
                 and cfg.codex_bin
                 and cfg.codex_fallback
-                and allow_codex_fallback
                 and _is_claude_unavailable(result)
             ):
                 log.warning("claude unavailable (HTTP %s) — fallback to codex",
@@ -3473,39 +3236,24 @@ async def _dispatch_to_claude_impl(
                 if not ctx.application.bot_data.get("stopping"):
                     # typing держит фоновая таска _typing_indicator — разовый
                     # send_chat_action здесь больше не нужен.
-                    # Ответы claude до сбоя остаются видны в теме задачи
-                    # (ревью Codex 19.10).
-                    claude_texts = result.texts
                     result = await _codex_as_claude_result(
                         cfg, prompt_text,
                         header=_("⚠️ claude недоступен ({reason}) → ответ через GPT (codex)").format(reason=reason),
                         agent_context=agent_context,
-                        # План только читает и у GPT (ревью Codex 13.10). Песочница
-                        # из настройки только у текста Ивана: фон и кнопки (вопрос,
-                        # план, отклик) всегда на чтение (проект шага 1, 2.1).
-                        # Обдумывание задачи у GPT на чтение, как раньше в режиме
-                        # plan: у него нет правила промта темы (ревью 04.11.2026).
+                        # Песочница из настройки только у текста Ивана: фон и кнопки
+                        # (вопрос, отклик) всегда на чтение (проект шага 1, 2.1).
                         sandbox=(cfg.codex_fallback_sandbox
-                                 if permission_mode != "plan" and not unattended and not from_callback
-                                 and expect_epoch is None and expect_plan is None
-                                 and not (task is not None and exec_task is None) else "read-only"),
+                                 if not unattended and not from_callback
+                                 and expect_epoch is None else "read-only"),
                         chat_key=chat_key, process_registry=procs,
                         should_stop=lambda: bool(ctx.application.bot_data.get("stopping")),
                         unexited=unexited)
                     codex_fallback = True
-            elif (result.is_error and not allow_codex_fallback and _is_claude_unavailable(result)
-                  and deal is None and not stopped_by_ivan
-                  and not ctx.application.bot_data.get("stopping")):
-                # Одобренный план в GPT не уходит: там нет карточек, а песочница
-                # с записью (проект шага 3, 1.8). Выполнение стоит, Иван решает сам.
-                # Прежняя ✅ уже не действует: в тексте путь повтора (ревью 14.10).
-                with contextlib.suppress(Exception):
-                    await msg.reply_text(_("⚠️ claude недоступен, выполнение в GPT не передаю. "
-                                         "Проверь, что успело сделаться; повторить: напиши здесь, "
-                                         "что дальше, и «делай» под новым проектом"))
-        if permission_mode == "plan":
-            # Под замком: карточка уйдёт после него (ревью 11.10.2026).
-            plan_snapshot = _plan_snapshot(ctx, chat_key)
+            # Отметка снимается после запасного Codex, а не в finally рана:
+            # «стоп», пока отвечает GPT, должен её застать (ревью 09.12.2026,
+            # С1). Читает её конец этого рана ниже, уже без замка.
+            if _run_stops(ctx).get(chat_key) is stop_mark:
+                _run_stops(ctx).pop(chat_key, None)
 
     # После завершения claude (success/error/partial) гасим оставшиеся pending
     # approvals: hook-процесс уже не получит ответа, а Telegram-кнопка жила
@@ -3519,61 +3267,26 @@ async def _dispatch_to_claude_impl(
         await _offer_login(update, ctx, "codex")
     reply = result.text
     # Ран снял сам Иван (/cancel, «стоп», «!»-поправка, /reset force): его
-    # подтверждение уже сказало «остановлено». Только в обычной теме: в теме
-    # задачи, деле и мастерской ответ рана несёт и итог (аудит удобства 31.10.2026).
+    # подтверждение уже сказало «остановлено». Только в обычной теме: в
+    # мастерской ответ рана несёт и итог (аудит удобства 31.10.2026).
     # Пачку, снятую /cancel до старта процесса, тоже снял Иван.
     user_stop = (stop_mark is not None and stop_mark.stopped) or (pack is not None and pack.cancelled)
-    quiet_stop = (_quiet_after_user_stop(result, user_stop)
-                  and task is None and deal is None and reply_sink is None and reply_sent is None
+    # Запасной и ручной («gpt: …») Codex, погашенный «стопом», тоже молчит
+    # (ревью 09.12.2026, С1).
+    quiet_stop = ((_quiet_after_user_stop(result, user_stop)
+                   or (user_stop and (codex_fallback or forced_codex) and result.is_error))
                   and not _is_background(cfg, chat_key) and not result.texts
                   and not ctx.application.bot_data.get("stopping"))
     if result.is_error and ctx.application.bot_data.get("stopping"):
         # Ран оборвала остановка бота (SIGTERM от stop() или systemd), а не
         # /cancel: «отменено (signal -15)» сбивало с толку (ревью 12.10.2026).
         reply = _("♻️ Бот перезапускается, ран прерван. Повтори запрос после рестарта.")
-        if deal is not None and not deal.get("started"):
-            # Ход дела не начался: ответ остаётся принятым и уйдёт сам (_deals_resume).
-            reply = _("♻️ Бот перезапускается: ответ уйдёт в дело после рестарта.")
-        if exec_task is not None:
-            # Прежнее одобрение уже не действует: путь повтора, как при
-            # недоступном claude (ревью 14.10).
-            reply = _("♻️ Бот перезапускается, выполнение прервано. Проверь, что успело сделаться; "
-                      "повторить: напиши здесь, что дальше, и «делай» под новым проектом")
-    if result.session_lost and not untrusted and deal is None:
+    if result.session_lost and not untrusted:
         # Ран по чужому тексту и так каждый раз свежий: сессию темы он не терял.
         # Строкой футера (ux.md 15): ответ этого хода идёт следом.
         note = _("⚠️ не удалось закрепить session_id: следующее сообщение начнёт новый разговор.")
         turn_notes.append(note)
 
-    # Маркер проекта решения в теме задачи (tasks.extract_do): Иван его не
-    # видит, кнопку «Делай» бот ставит сам. Из ответа GPT и с ошибкой маркер
-    # тоже вырезается, но проектом такой ответ не становится.
-    do_skill = None
-    texts = claude_texts if codex_fallback else result.texts
-    if task is not None and texts:
-        # Все ответы рана: после главного агент мог ответить ещё на
-        # уведомление фоновой задачи, а ран мог потом упасть (разбор задач
-        # 19.10.2026). Маркеры проекта и вопроса действуют только у последнего
-        # ответа: прежний следующий мог отменить (ревью Codex 19.10).
-        earlier = list(texts)
-        # Ответ рана, снятого Иваном после выхода claude, это последний текст
-        # с пометкой спереди (run_claude, user_stopped); при остановке бота
-        # ответом стала весть о перезапуске, и последний текст остаётся.
-        if not codex_fallback and (result.text == earlier[-1] or (
-                result.signalled and result.text.endswith("\n\n" + earlier[-1])
-                and not ctx.application.bot_data.get("stopping"))):
-            earlier.pop()
-        earlier = [extract_later_marker(extract_voice_marker(extract_quiet_marker(extract_loud_marker(
-                       extract_ask_markers(tasks.extract_do(t)[1])[1])[1])[1])[1])[1]
-                   for t in earlier]
-        reply = tasks.run_reply(earlier + [reply], reply)
-    if think_rev is not None:
-        do_skill, reply = tasks.extract_do(reply)
-        if result.is_error or codex_fallback:
-            do_skill = None
-    elif exec_task is not None:
-        # Маркер в ответе выполнения проектом не становится, Ивану он не нужен.
-        reply = tasks.extract_do(reply)[1]
     # Извлекаем SEND_FILE-маркеры до voice/text. Файлы отправятся после
     # основного ответа отдельными сообщениями (нельзя засунуть в voice).
     # Ран по чужому тексту файлы не отправляет: маркер мог прийти из самого
@@ -3584,8 +3297,9 @@ async def _dispatch_to_claude_impl(
         max_bytes=send_file_max_bytes(cfg),
     )
     # ASK-маркеры: до двух вопросов с вариантами уедут кнопками после основного
-    # ответа, каждый своей карточкой (replies.ASK_MAX_CARDS).
-    asks, reply = extract_ask_markers(reply)
+    # ответа, каждый своей карточкой (replies.ASK_MAX_CARDS); остальные ниже
+    # дописываются строками, сырая метка в ответе не остаётся.
+    asks, reply = extract_ask_markers(reply, limit=None)
     loud, reply = extract_loud_marker(reply)
     quiet, reply = extract_quiet_marker(reply)
     # Метки-флаги до LATER: тот срабатывает, только если стоит последним.
@@ -3595,15 +3309,16 @@ async def _dispatch_to_claude_impl(
         # Ответ рана, снятого Иваном (и итог-ошибка с кодом 0): показать, но не
         # исполнять его метки (вопрос кнопками, файлы, «позже», громко,
         # голосом), как у прежних текстов снятого рана.
+        if asks:
+            reply = (reply.rstrip() + "\n\n" + _asks_as_text(asks)).strip()
         files_to_send, asks, later = [], [], None
         loud = voice_asked = False
     if voice_asked and not send_voice_reply:
-        if untrusted or unattended or deal is not None:
+        if untrusted or unattended:
             # Голос просит только сам Иван в живом ране: метка из чужого текста
             # или фонового пробуждения не тратит синтез (решение 08.11.2026).
-            # Ход дела идёт текстом с ярлыком: голос был бы дублем без ярлыка.
-            log.info("voice marker ignored chat=%s untrusted=%s unattended=%s deal=%s",
-                     chat_key, untrusted, unattended, deal is not None)
+            log.info("voice marker ignored chat=%s untrusted=%s unattended=%s",
+                     chat_key, untrusted, unattended)
         else:
             log.info("voice marker chat=%s", chat_key)
             send_voice_reply = True
@@ -3616,27 +3331,32 @@ async def _dispatch_to_claude_impl(
     # звуке, ответе GPT и неотправленном одобренном (ниже).
     workshop = _is_background(cfg, chat_key)
     ws_question = ""
+    ws_asks: list[tuple[str, list[str]]] = []
     if quiet_stop:
         log.info("reply of user-stopped run not sent chat=%s", chat_key)
         return
     if later is not None:
         # Повторная проверка, которую агент назначил себе сам: итог строкой футера.
-        refusal = _later_refusal(untrusted=untrusted, task=task, deal=deal, workshop=workshop,
-                                 plan=permission_mode == "plan",
+        refusal = _later_refusal(untrusted=untrusted, workshop=workshop,
                                  gpt=codex_fallback or forced_codex, error=result.is_error)
         if refusal:
             log.info("later marker dropped chat=%s: %s", chat_key, refusal)
             later_note = _("⏰ «позже» не поставлено: {reason}").format(reason=refusal)
         else:
             try:
-                later_note = schedule_later(ctx.application, chat_key, chat_id, thread_id,
-                                            later[0], later[1], _LATER_HOPS.get() + 1,
-                                            silent=_SILENT_RUN.get())[1]
+                later_jid, later_note = schedule_later(ctx.application, chat_key, chat_id, thread_id,
+                                                       later[0], later[1], _LATER_HOPS.get() + 1,
+                                                       silent=_SILENT_RUN.get())
             except Exception:
                 # Сбой постановки не отнимает готовый ответ.
                 log.exception("later: schedule failed chat=%s", chat_key)
-                later_note = _("⏰ «позже» не поставлено: сбой записи задания, смотри журнал бота")
-        turn_notes.append(later_note)
+                later_jid, later_note = None, _("⏰ «позже» не поставлено: сбой записи задания, смотри журнал бота")
+            if later_jid is not None:
+                # Поставленная проверка строкой под ответом не идёт (слово Ивана
+                # 16.12.2026: строки «⏰ позже» не показывать); список в /at.
+                later_note = ""
+        if later_note:
+            turn_notes.append(later_note)
     if (quiet and not reply.strip() and not loud and not result.is_error and not asks
             and not files_to_send and (untrusted or _SILENT_RUN.get())):
         # Только весь ответ целиком и только в ране без звука: метка рядом с
@@ -3644,28 +3364,26 @@ async def _dispatch_to_claude_impl(
         log.info("quiet run: no message chat=%s", chat_key)
         return
     if step_note:
-        # Шаг проверки «позже» (tg_at): первой из служебных строк футера ответа,
-        # а не отдельным сообщением до рана. Ран не состоялся или промолчал
-        # меткой QUIET: строки нет.
-        turn_notes.insert(0, step_note)
+        # Шаг проверки «позже» (tg_at) строкой под ответом не идёт (слово Ивана
+        # 16.12.2026: строки «⏰ позже» не показывать), только в журнал.
+        log.info("later step answered chat=%s: %s", chat_key, step_note)
     if (workshop or untrusted) and asks:
         # Тема мастерской заглушена, кнопки там никто не увидит: вопрос текстом
         # в ответ, ответ пересылается в личку (проект Домового 22.10.2026).
         # Ран по чужому тексту тоже без кнопок: его свежая сессия только
         # читает, отвечать на вопрос Иван будет Домовому (проект шага 1, 2.5).
+        # Вопросы мастерской (не темы откликов) приходят в личку кнопками:
+        # первый под итогом, следующие своими сообщениями; нажатие идёт личке
+        # ответом на это сообщение (tg_cards.on_workshop_ask_pick, слова Ивана
+        # 02.12.2026; несколько вопросов с 18.12.2026).
+        ws_asks = asks if (not untrusted and _is_workshop(cfg, chat_key)) else []
         ws_question = _asks_as_text(asks)
         reply = (reply.rstrip() + "\n\n" + ws_question).strip()
         asks = []
-    deal_card: dict | None = None
-    if deal is not None:
-        # Итог хода дела на диск до отправки: сбой Telegram ход не повторит.
-        # Новый вопрос внутри дела остаётся в деле (проект В1, 2.5); у дела
-        # один вопрос, второй уходит в его ответ текстом.
-        extra = _asks_as_text(asks[1:])
-        if extra:
-            reply = (reply.rstrip() + "\n\n" + extra).strip()
-        deal_card = _deal_finish(ctx.application, deal, result, reply, asks[0] if asks else None)
-        asks = []
+    elif len(asks) > ASK_MAX_CARDS:
+        # Третий вопрос и дальше карточкой не станут: строкой в конце ответа.
+        reply = (reply.rstrip() + "\n\n" + _asks_as_text(asks[ASK_MAX_CARDS:])).strip()
+        asks = asks[:ASK_MAX_CARDS]
     waiting = [(a, _ask_waiting(ctx, chat_key, a, permission_mode=permission_mode,
                                 untrusted=untrusted, epoch=run_epoch)) for a in asks]
     held_asks = [a for a, card in waiting if card]
@@ -3689,18 +3407,14 @@ async def _dispatch_to_claude_impl(
             hang_text = "\n".join(lines)
     full_reply = (reply.rstrip() + "\n\n" + hang_text).strip() if hang_text else reply
 
-    if reply_sink is not None:
-        # До отправки: сбой Telegram не теряет итог выполнения задачи (ревью
-        # Codex 16.10).
-        reply_sink.append((full_reply, plan_snapshot, not result.is_error and not codex_fallback))
-    if (workshop and unattended and quiet and not (result.is_error or loud or ws_question or codex_fallback)
-            and (event_ref or {}).get("poruch") is not True):
+    if workshop and unattended and quiet and not (result.is_error or loud or ws_question or codex_fallback):
         # Итог фонового рана с меткой <<QUIET>> рядом с текстом остаётся в теме
         # и в личку не идёт: подготовка утра Домового писала отчёт и метку, а бот
         # пересылал его каждое утро (замер 20-26.11.2026). Сбой, звук, вопрос и
         # ответ запасного GPT доходят; ран по кнопке Ивана (✅) пересылается
-        # всегда: итог там его подтверждение. Итог поручения на время нужен
-        # всегда (domovoy/poruch.py, silent: false), метка его не глушит.
+        # всегда: итог там его подтверждение. Итог поручения на время так же
+        # (решение Ивана 28.11.2026 взамен 27.11: проверки «работает» тонули
+        # вместе с известием о билетах).
         log.info("workshop forward skipped: quiet chat=%s", chat_key)
     elif (workshop and _is_otklik_topic(cfg, chat_key)
           and not (result.is_error or loud or ws_question or codex_fallback)
@@ -3717,7 +3431,20 @@ async def _dispatch_to_claude_impl(
         # её сбой итог не съест.
         await _workshop_forward(ctx, cfg, chat_key, thread_id,
                                 reply[:-len(ws_question)] if ws_question else reply, result.is_error, ws_question,
-                                loud=loud, brief=(event_ref or {}).get("poruch") is True)
+                                loud=loud, asks=ws_asks)
+    elif not workshop and background and result.is_error and not user_stop:
+        # Фоновый запуск в обычной теме (событие, /at) кончился сбоем: ответ с
+        # ошибкой уйдёт в тему, где Ивана может не быть; в личку строка со
+        # звуком, как сбой мастерской (решение Ивана 30.11.2026). Обрыв
+        # остановкой бота и лимит (продолжение бот ставит сам) по тишине рана.
+        if ctx.application.bot_data.get("stopping"):
+            note = _("фоновый запуск оборвала остановка бота, повтора не будет, подробности в теме")
+        elif result.limit_hit:
+            note = _("фоновый запуск упёрся в лимит подписки, подробности в теме")
+        else:
+            note = _("фоновый запуск кончился сбоем, подробности в теме")
+        await _topic_note(ctx.application, chat_id, thread_id, note,
+                          _SILENT_RUN.get() if result.limit_hit or ctx.application.bot_data.get("stopping") else False)
     voiced = False
     # Метка звука: в тихом ране со звуком только сам ответ, файлы, футер и
     # кнопки остаются тихими (replies.extract_loud_marker).
@@ -3725,18 +3452,15 @@ async def _dispatch_to_claude_impl(
     if loud_token is not None:
         log.info("loud reply in silent run chat=%s", chat_key)
     try:
-        if send_voice_reply and openai_client is not None and reply.strip():
+        if send_voice_reply and tts_available(openai_client, cfg) and reply.strip():
             voiced = await _send_voice_series(cfg, ctx, update, chat_id, openai_client, reply)
             if voiced and hang_text:
                 # Срочное текстом после голосовой серии, последним сообщением.
                 await send_reply_text(cfg, update, hang_text)
-        if deal is not None:
-            # Ярлык на каждом куске: свайп на любой из них продолжает дело.
-            await send_text_to(cfg, msg, full_reply, head=deal["head"])
-        elif not voiced:
+        if not voiced:
             # Под ответом Claude человеку; ход с вопросом кнопками их не смешивает.
             check = (codex_check_markup(ctx, prompt_text, reply)
-                     if (cfg.codex_bin and not unattended and not untrusted and not workshop and task is None
+                     if (cfg.codex_bin and not unattended and not untrusted and not workshop
                          and not asks and not result.is_error and not codex_fallback and not forced_codex)
                      else None)
             await send_reply_text(cfg, update, full_reply, **({"reply_markup": check} if check else {}))
@@ -3745,36 +3469,17 @@ async def _dispatch_to_claude_impl(
             _SILENT_RUN.reset(loud_token)
     if hang_text:
         log.info("hangs appended chat=%s n=%d", chat_key, hang_text.count("\n") + 1)
-    if reply_sent is not None:
-        reply_sent.append(True)
     await send_files(update, files_to_send, local=tg_api.on_local_server(cfg),
                      max_bytes=send_file_max_bytes(cfg))
-    if task_cost is not None:
-        # В теме задачи футер называет и расход задачи (проект шага 3, 1.6).
-        model_note = " · ".join(n for n in (model_note, tasks.cost_note(task_cost[2])) if n)
     if await send_cost_footer(cfg, update, result, model_note,
                               warn_reset=not _autocompact_for(cfg, chat_key),
                               notes=turn_notes) and turn_notes:
         turn_notes.clear()
-    if task_cost is not None:
-        await _task_cost_seen(ctx, *task_cost)
-    if do_skill is not None and reply.strip():
-        await _task_thought(ctx, update, task, think_rev, reply, do_skill)
-    if deal_card is not None:
-        await _send_deal_card(ctx, msg, deal_card)
-    as_deals = (_DEAL_ASKS.get() and not untrusted and permission_mode == "bypassPermissions"
-                 and task is None and not codex_fallback and not result.is_error
-                 and result.session_id and result.last_uuid)
     # Не гасить: ждущую карточку этого чата и карточку того же ответа, ушедшую
     # раньше; прочие прежние гаснут (один текущий ответ с вопросами на чат).
     keep = {card for _a, card in waiting if card}
     sent: set[str] = set()
     for ask in asks:
-        if as_deals and await _deal_open(ctx, msg, chat_id, thread_id, ask, qsid=result.session_id,
-                                          quuid=result.last_uuid, qepoch=run_epoch):
-            # Вопрос утреннего плана стал делом (проект В1, 2.1); у каждого своё
-            # дело, сверх DEAL_CAP открытых обычная карточка.
-            continue
         card = await _send_ask_card(
             ctx, update, chat_key, ask,
             permission_mode=permission_mode, untrusted=untrusted, epoch=run_epoch,
@@ -3787,23 +3492,10 @@ async def _dispatch_to_claude_impl(
         if card:
             sent.add(card)
             keep.add(card)
-    if (not asks and permission_mode == "plan" and not result.is_error and reply.strip()
-            and not ask_held):
-        if _task_for(cfg, chat_id, thread_id, ctx) is not None:
-            pass  # в теме задачи проект решения под «Делай» ставит _task_thought
-        elif codex_fallback:
-            # План сочинил GPT, а «Выполнять» отправил бы claude одобрение
-            # плана, которого в его сессии нет (ревью 12.10.2026).
-            await msg.reply_text(
-                _("⚠️ план выше составил GPT, пока claude недоступен: кнопок выполнения нет, "
-                  "повтори /plan, когда claude вернётся.")
-            )
-        else:
-            await _send_plan_card(ctx, update, chat_key, plan_snapshot)
 
 
 def _asks_as_text(asks: list[tuple[str, list[str]]]) -> str:
-    """Вопросы без кнопок строками ответа: мастерская, чужой текст, второй вопрос дела."""
+    """Вопросы без кнопок строками ответа: мастерская, чужой текст."""
     return "\n".join(_("Вопрос: {question} ({options})").format(question=q, options="; ".join(opts))
                      for q, opts in asks)
 
@@ -3869,7 +3561,7 @@ def _something_to_stop(ctx: ContextTypes.DEFAULT_TYPE, chat_key: str) -> bool:
     at_jobs = ctx.application.bot_data.get("at_jobs")
     return bool(procs_mod.running(proc) or _chat_lock(ctx, chat_key).locked()
                 or _gather_pending(ctx, chat_key) or _turn_packs(ctx).get(chat_key)
-                or (at_jobs is not None and _drained_find(at_jobs, chat_key) is not None))
+                or (at_jobs is not None and _drained_find(at_jobs, chat_key, picks=True) is not None))
 
 
 def _text_in_context(cfg: Config, msg: Any, text: str) -> str:
@@ -3878,11 +3570,11 @@ def _text_in_context(cfg: Config, msg: Any, text: str) -> str:
     # него после idle-TTL/reset Claude вообще не знает, о чём речь.
     quoted = msg.reply_to_message
     if quoted is not None and (quoted.text or quoted.caption):
-        src = (quoted.text or quoted.caption or "")[:1000]
+        src = excerpt(quoted.text or quoted.caption or "", 1000, 400)
         # Цитата в ограждении: имя заказчика в ней (ответ бота, план) иначе
         # закрепило бы его память за новой сессией при нейтральных словах
         # Ивана (ревью Codex 14.10).
-        text = _("[Пользователь отвечает на сообщение ниже]\n{quote}\n\n{text}").format(quote=tasks.fence(src), text=text)
+        text = _("[Пользователь отвечает на сообщение ниже]\n{quote}\n\n{text}").format(quote=news.fence(src), text=text)
     return _news_context(cfg, msg, text)
 
 
@@ -3995,8 +3687,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             await msg.reply_text(_("⏳ этот файл ещё качается, подожди"))
         else:
             log.info("media retry chat=%s message=%s", msg.chat_id, msg.reply_to_message.message_id)
-            # Повтор идёт обычным ходом: если оригинал сам был свайпом на дело
-            # или задачу, этого Bot API во вложенном сообщении не передаёт.
+            # Повтор идёт обычным ходом.
             await retry(Update(update.update_id, message=msg.reply_to_message), ctx)
         return
     urgent = _urgent_word(msg)
@@ -4005,19 +3696,6 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         # встают в пачку хода (решение Ивана 29.10.2026).
         # «Ничего не отправляй» одним сообщением с подтверждением остановки.
         await on_cancel(update, ctx, nosend=urgent == "nosend")
-        return
-    if _is_task_ask_reply(ctx, msg):
-        # Ответ на подсказку пустой /task: слова новой задачи, а не ход
-        # обсуждения темы, где его написали (проект шага 3, 1.4).
-        await _task_command(update, ctx, (msg.text or "").strip())
-        return
-    deal_id = _deal_reply_target(ctx, msg)
-    if deal_id is not None and await _deal_swipe(update, ctx, deal_id, msg.text or ""):
-        # Свайп на сообщение дела: ход дела до «!», склейки и /compose, с
-        # главным разговором не склеивается (проект В1, 2.6).
-        return
-    if await _task_touch(ctx, update, msg.text):
-        # «Делай» под проектом в теме задачи: одобрение, в Claude не идёт.
         return
     # Ответ на карточку в теме откликов: карточка в правке до хода, текст идёт дальше.
     card_ref = otklik_reply_edit(ctx, cfg, update)
@@ -4052,7 +3730,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if into_pack is not None and not into_pack.taken:
             # Пачку уже везут: поправка дописывается в неё до прерывания, иначе
             # везущий взял бы замок раньше и ушёл без неё (ревью Codex 29.10).
-            into_pack.items.append(PackItem(_news_context(cfg, msg, text), msg, voice=voice_trigger))
+            into_pack.items.append(PackItem(
+                _news_context(cfg, msg, text), msg, voice=voice_trigger,
+                gathered=_gather_ready(pending, first=True) if pending is not None else ()))
         else:
             into_pack = None
         if lock.locked() and procs_mod.running(proc):
@@ -4071,7 +3751,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             _mark_user_stop(ctx, chat_key)
             note = _("⏹ прерываю текущий ран, поправка уйдёт следом…")
             if queued:
-                note += _("\n⚠️ перед ней в очереди ещё {count} сообщ. — /cancel их не трогает").format(count=queued)
+                note += _("\n⚠️ перед ней в очереди ещё {count} сообщ., /cancel их не трогает").format(count=queued)
             # Сбой показа не отменяет прерывания: отметка уже стоит, и целый
             # ответ рана иначе пришёл бы как «остановлен» (ревью Codex 27.11.2026).
             with contextlib.suppress(Exception):
@@ -4102,7 +3782,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     # Compose-буфер: копим вместо отправки.
     n = _compose_add(ctx, chat_key, text)
     if n is not None:
-        await msg.reply_text(_("📥 в буфере {n}. /go — отправить").format(n=n))
+        await msg.reply_text(_compose_hint(n))
         return
 
     log.info(
@@ -4150,7 +3830,6 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_allowed(cfg, update):
         log.warning("denied photo user_id=%s", user.id if user else None)
         return
-    await _task_touch(ctx, update)
     if msg is None:
         return
     chat_key, _unused, _unused = _chat_key(update)
@@ -4246,7 +3925,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         # надо ли вызывать Read или просто принять во внимание.
         prompt = _(
             "[Пользователь прислал изображение: {target}]\n\n"
-            "Учти этот скриншот в нашем разговоре — посмотри его (Read), "
+            "Учти этот скриншот в нашем разговоре: посмотри его (Read), "
             "если содержание явно требует ответа."
         ).format(target=target)
     prompt = _forward_note(msg) + prompt
@@ -4274,7 +3953,7 @@ async def _deliver_piece(
             n = _compose_fill(ctx, chat_key, slot, prompt)
             if n is not None:
                 _gather_release(gslot)
-                await msg.reply_text(_("📥 в буфере {n}. /go — отправить").format(n=n))
+                await msg.reply_text(_compose_hint(n))
                 return
             if _compose_cancelled(ctx, chat_key, slot):
                 _gather_release(gslot)
@@ -4324,7 +4003,6 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_allowed(cfg, update):
         log.warning("denied file user_id=%s", user.id if user else None)
         return
-    await _task_touch(ctx, update)
     if msg is None:
         return
 
@@ -4408,10 +4086,10 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     else:
         prompt = _(
             "{header}\n\n"
-            "Учти этот файл в нашем разговоре — открой через Read, "
+            "Учти этот файл в нашем разговоре: открой через Read, "
             "если содержание явно требует ответа. PDF читается напрямую, "
-            "docx — через `unzip -p <path> word/document.xml` либо pandoc/LibreOffice; "
-            "video/audio — Read не покажет содержание, при необходимости транскрибируй через ffmpeg + whisper."
+            "docx через `unzip -p <path> word/document.xml` либо pandoc/LibreOffice; "
+            "video/audio: Read не покажет содержание, при необходимости транскрибируй через ffmpeg + whisper."
         ).format(header=header)
     prompt = _forward_note(msg) + prompt
     await _deliver_piece(update, ctx, chat_key, prompt, gslot, slot, work)
@@ -4490,16 +4168,8 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_allowed(cfg, update):
         log.warning("denied voice user_id=%s", user.id if user else None)
         return
-    # Ответ на подсказку пустой /task: после расшифровки это слова новой
-    # задачи, а не ход обсуждения этой темы и не кусок склейки (проект
-    # шага 3, 1.4). Тему задачи голос трогает после расшифровки: «делай»
-    # голосом за рулём одобряет проект (переделка 16.10.2026).
-    ask = msg is not None and _is_task_ask_reply(ctx, msg)
     if msg is None or msg.voice is None:
         return
-    # Проект темы задачи на момент отправки голосового: «делай» одобрит только
-    # его, а не проект, появившийся за время расшифровки (ревью Codex 19.10).
-    seen_sha = _task_seen_sha(ctx, update)
     local_ok = local_stt_ready(cfg)
     if openai_client is None and not local_ok:
         await msg.reply_text(_("⚠️ голос выключен (пустой OPENAI_API_KEY в .env)"))
@@ -4511,10 +4181,8 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     # Слот в compose-буфере занимаем ДО скачивания и STT: иначе /go, нажатый
     # за эти секунды, уехал бы без этого голосового.
     chat_key, _unused, _unused = _chat_key(update)
-    # Голосовое свайпом на сообщение дела идёт в дело, мимо склейки (проект В1, 2.6).
-    deal_id = None if ask else _deal_reply_target(ctx, msg)
-    slot = None if ask or deal_id else _compose_reserve(ctx, chat_key)
-    gslot = None if ask or deal_id else _gather_reserve(update, ctx, chat_key)  # см. on_photo
+    slot = _compose_reserve(ctx, chat_key)
+    gslot = _gather_reserve(update, ctx, chat_key)  # см. on_photo
     # Индикатор после резерва: пока он ждал сеть, следующий текст или /go
     # занимали место первыми и переворачивали порядок (ревью 12.10.2026).
     try:
@@ -4547,7 +4215,7 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         stt_err: Exception | None = None
         if openai_client is not None:
             try:
-                heard = await transcribe(openai_client, cfg, tmp)
+                heard = await transcribe(openai_client, cfg, tmp, msg.voice.duration)
             except Exception as e:
                 log.exception("STT failed")
                 stt_err = e
@@ -4624,27 +4292,18 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             await on_cancel(update, ctx, nosend=urgent == "nosend")
             return
         # Остановить нечего: слово идёт Claude обычным путём, место заново.
-        slot = None if ask or deal_id else _compose_reserve(ctx, chat_key)
-        gslot = None if ask or deal_id else _gather_reserve(update, ctx, chat_key)
-    # Эхо расшифровки без звука (звенеть должен ответ) и кусками по лимиту и без права уронить запрос: длинная
-    # расшифровка (больше 4096) или сбой отправки теряли голосовое целиком
-    # (ревью 12.10.2026).
-    try:
-        echo = (_("🎙 Услышал ({how}): {heard}").format(how=local_label, heard=heard) if local_label
-                else _("🎙 Услышал: {heard}").format(heard=heard))
-        for chunk in split_for_telegram(echo, cfg.telegram_text_limit):
-            await msg.reply_text(chunk, disable_notification=True)
-    except Exception:
-        log.exception("voice transcript echo failed")
-    if ask:
-        await _task_command(update, ctx, heard)
-        return
-    if deal_id is not None and await _deal_swipe(update, ctx, deal_id, heard):
-        return
-    if await _task_touch(ctx, update, heard, seen_sha=seen_sha):
-        _compose_release(ctx, chat_key, slot)
-        _gather_release(gslot)
-        return
+        slot = _compose_reserve(ctx, chat_key)
+        gslot = _gather_reserve(update, ctx, chat_key)
+    # Эха расшифровки «🎙 Услышал» нет (слово Ивана 16.12.2026, проба: «Давай
+    # попробуем убрать»). Причина ухода на локальное распознавание (пустой
+    # баланс, сбой OpenAI) не теряется: строкой без текста расшифровки; без
+    # ключа OpenAI локальный путь обычный, строки нет.
+    if local_label and openai_client is not None:
+        try:
+            await msg.reply_text(_("🎙 {how}").format(how=local_label),
+                                 disable_notification=True)
+        except Exception:
+            log.exception("voice local label note failed")
     # Голосом на карточку отклика в теме, как текстом; отменённое /cancel не правит.
     dropped = (gslot is not None and gslot[0].cancelled) or _compose_cancelled(ctx, chat_key, slot)
     card_ref = "" if dropped else otklik_reply_edit(ctx, cfg, update)
@@ -4658,7 +4317,7 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         n = _compose_fill(ctx, chat_key, slot, heard)
         if n is not None:
             _gather_release(gslot)
-            await msg.reply_text(_("📥 в буфере {n}. /go — отправить").format(n=n))
+            await msg.reply_text(_compose_hint(n))
             return
         if _compose_cancelled(ctx, chat_key, slot):
             _gather_release(gslot)
@@ -4704,17 +4363,26 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
     # Отправка от имени Ивана: решение только с её собственной карточки.
     # Ревью Codex 12.10.2026.
-    # Карточка плана так же: её ✅ выдаёт права на весь запуск (ревью Codex 29.10).
     pending_now = registry.get(approval_id)
     if pending_now is not None and (outbound.is_send(pending_now.tool_name)
-                                    or outbound.MAILSEND_CARD_KEY in pending_now.tool_input
-                                    or PLAN_CARD_KEY in pending_now.tool_input):
+                                    or outbound.MAILSEND_CARD_KEY in pending_now.tool_input):
         msg = query.message
         expected_chat = (pending_now.target_chat_id if pending_now.target_chat_id is not None
                          else cfg.primary_chat_id)
         if (msg is None or msg.message_id != pending_now.telegram_message_id
                 or msg.chat_id != expected_chat):
             log.warning("approve: aid=%s отправки нажат не с его карточки", approval_id)
+            # Старая карточка той же отправки (повтор после таймаута
+            # Telegram): решения с неё нет, кнопки снять и сказать, где жать
+            # (ревью 09.12.2026, Н1). Номер текущей ещё не известен: это может
+            # быть она сама, кнопки остаются. Удалённое сообщение без chat_id.
+            if (msg is not None and pending_now.telegram_message_id is not None
+                    and getattr(msg, "chat_id", None) == expected_chat):
+                await buttons.strip_buttons(query)
+                try:
+                    await msg.reply_text(_("⚠️ эта карточка устарела: жми ✅ или ❌ на карточке ниже"))
+                except Exception:
+                    log.debug("old card note failed", exc_info=True)
             return
     # ✅ только по карточке, которую нарисовал бот: текст, кнопки и сущности
     # текста. Агент знает ключ бота и мог переписать карточку или подписи
@@ -4784,9 +4452,8 @@ def _is_card_of(msg, pending, expected_chat: int) -> bool:
     """Сообщение и есть карточка pending: тот же чат и тема, а в клавиатуре
     самого сообщения его кнопка. callback_data Telegram не сверяет с кнопками
     сообщения, а клавиатуру сообщения подставить нельзя (ревью Codex 29.10).
-    Карточке отправки от имени Ивана и плана номер не подбирается никогда."""
-    if (outbound.is_send(pending.tool_name) or outbound.MAILSEND_CARD_KEY in pending.tool_input
-            or PLAN_CARD_KEY in pending.tool_input):
+    Карточке отправки от имени Ивана номер не подбирается никогда."""
+    if outbound.is_send(pending.tool_name) or outbound.MAILSEND_CARD_KEY in pending.tool_input:
         return False
     # Тема как в _chat_key: у General message_thread_id бывает, но это не тема.
     thread = getattr(msg, "message_thread_id", None) if getattr(msg, "is_topic_message", False) else None
@@ -5004,9 +4671,6 @@ async def _attachment_cleanup_loop(cfg: Config) -> None:
 # чат не шлёт: ранние ветки handle_approve (untrusted, allow:default)
 # отвечают раньше карточки и уведомлений.
 _SILENT_RUN: contextvars.ContextVar[bool] = contextvars.ContextVar("silent_run", default=False)
-# Ран пробуждения с флагом "asks": "deal" (утро Домового): его вопросы
-# становятся делами (опыт В1, docs/design-2026-10-26-v1.md).
-_DEAL_ASKS: contextvars.ContextVar[bool] = contextvars.ContextVar("deal_asks", default=False)
 # Шаг цепочки повторных проверок агента (<<LATER:...>>, tg_at.schedule_later):
 # ставит ран такой проверки, у рана по слову Ивана 0, и счёт идёт заново.
 _LATER_HOPS: contextvars.ContextVar[int] = contextvars.ContextVar("later_hops", default=0)
@@ -5086,8 +4750,6 @@ def build_app(cfg: Config) -> Application:
     # Сессии ранов по чужому тексту (сторож, слушатель): свои, свежие на
     # каждый ран, переписку темы они не продолжают (проект шага 1, 2.5).
     app.bot_data["foreign_sessions"] = SessionStore(cfg.state_dir / "foreign_sessions.json")
-    # Сессия хода дела на время рана; постоянная копия в реестре дел (проект В1, 2.5).
-    app.bot_data["deal_sessions"] = SessionStore(cfg.state_dir / "deal_sessions.json")
     # Персист-кэш имён forum-тем (chat_key -> name) для авто-скоупинга проектов.
     # Наполняется из forum_topic_created/edited; переживает рестарт.
     app.bot_data["topic_names"] = SessionStore(cfg.state_dir / "topic_names.json")
@@ -5114,8 +4776,6 @@ def build_app(cfg: Config) -> Application:
     app.bot_data["at_jobs"] = SessionStore(cfg.state_dir / "at_jobs.json")
     # Сессии с чужим текстом (ран /event untrusted), см. _mark_untrusted_session.
     app.bot_data["untrusted_sessions"] = SessionStore(cfg.state_dir / "untrusted_sessions.json")
-    # Скоуп, с которым бот запускал сессию, см. _note_session_scope (ревью 12.10.2026).
-    app.bot_data["session_scopes"] = SessionStore(cfg.state_dir / "session_scopes.json")
     app.bot_data["registry"] = ApprovalRegistry()
     app.bot_data["chat_locks"] = {}
     app.bot_data["procs"] = {}
@@ -5147,22 +4807,26 @@ def build_app(cfg: Config) -> Application:
     own_command = not_edited & ~filters.FORWARDED
     app.add_handler(CommandHandler("start", on_start, filters=own_command))
     app.add_handler(CommandHandler("help", on_start, filters=own_command))
+    app.add_handler(CommandHandler("task", on_task, filters=own_command))
+    app.add_handler(CommandHandler(REMOVED_COMMANDS, on_removed_command, filters=own_command))
     app.add_handler(CommandHandler("reset", on_reset, filters=own_command))
     app.add_handler(CommandHandler("cancel", on_cancel, filters=own_command))
     app.add_handler(CommandHandler("status", on_status, filters=own_command))
     app.add_handler(CommandHandler("effort", on_effort, filters=own_command))
     app.add_handler(CommandHandler("model", on_model, filters=own_command))
     app.add_handler(CommandHandler("scope", on_scope, filters=own_command))
-    app.add_handler(CommandHandler("export", on_export, filters=own_command))
-    app.add_handler(CommandHandler("handback", on_handback, filters=own_command))
-    app.add_handler(CommandHandler("resume", on_resume, filters=own_command))
     app.add_handler(CommandHandler("compose", on_compose, filters=own_command))
     app.add_handler(CommandHandler("go", on_go, filters=own_command))
     app.add_handler(CommandHandler("at", on_at, filters=own_command))
-    app.add_handler(CommandHandler("plan", on_plan, filters=own_command))
-    app.add_handler(CommandHandler("task", on_task, filters=own_command))
     app.add_handler(CommandHandler("usage", on_usage, filters=own_command))
+    app.add_handler(CommandHandler("needed", on_needed, filters=own_command))
     app.add_handler(CommandHandler("keys", on_keys, filters=own_command))
+    # Команды-программы из SCRIPT_COMMANDS_FILE (tg_scripts): после своих, имя своей команды не занимают.
+    taken = {c for h in app.handlers.get(0, []) if isinstance(h, CommandHandler) for c in h.commands} | {"login", "authcode"}
+    app.bot_data["script_commands"] = _load_script_commands(os.environ.get("SCRIPT_COMMANDS_FILE", ""), taken)
+    if app.bot_data["script_commands"]:
+        app.add_handler(CommandHandler(list(app.bot_data["script_commands"]), on_script_command,
+                                       filters=own_command))
     # Нажатие кнопки /keys: раньше on_text и вложений, в Claude не уходит.
     # Пересланный такой же текст остаётся данными (own_command без FORWARDED).
     app.add_handler(MessageHandler(filters.Text(_key_labels()) & own_command, on_key_button))
@@ -5173,14 +4837,17 @@ def build_app(cfg: Config) -> Application:
     ))
     app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^appr:"))
     app.add_handler(CallbackQueryHandler(on_approval_full, pattern=r"^apprfull:"))
+    # Кнопки сгоревшей записи темы «Ждёт меня» (wait_topic, WAIT_CHAT_KEY).
+    app.add_handler(CallbackQueryHandler(wait_topic.on_pick, pattern=rf"^{wait_topic.PREFIX}:"))
     app.add_handler(CallbackQueryHandler(on_voice_full_text, pattern=r"^vtext:"))
-    app.add_handler(CallbackQueryHandler(on_resume_pick, pattern=r"^resume:"))
     app.add_handler(CallbackQueryHandler(on_ask_pick, pattern=r"^ask:"))
-    app.add_handler(CallbackQueryHandler(on_deal_pick, pattern=r"^deal:[0-9a-f]{8}:\d+(?::\d+)?$"))
+    app.add_handler(CallbackQueryHandler(on_workshop_ask_pick, pattern=r"^wsq:"))
+    # Дела утра, карточка плана и /resume убраны 03.12.2026: старые кнопки
+    # получают тихий отказ.
+    app.add_handler(CallbackQueryHandler(on_removed_pick, pattern=r"^(deal|plan|resume):"))
     app.add_handler(CallbackQueryHandler(on_run_watch_pick, pattern=r"^runwatch:"))
     app.add_handler(CallbackQueryHandler(on_news_pick, pattern=r"^news:"))
     app.add_handler(CallbackQueryHandler(on_restart_pick, pattern=r"^rst:"))
-    app.add_handler(CallbackQueryHandler(on_task_pick, pattern=r"^nt:"))
     app.add_handler(CallbackQueryHandler(on_otklik_pick, pattern=r"^otk:"))
     app.add_handler(CallbackQueryHandler(on_otklik_all_pick, pattern=r"^otka:"))
     if on_app_queue_pick is not None:
@@ -5188,7 +4855,6 @@ def build_app(cfg: Config) -> Application:
     else:
         log.warning("tg_app_launch not found: app queue buttons (appq:) are not handled")
     app.add_handler(CallbackQueryHandler(on_handoff_pick, pattern=r"^ho:"))
-    app.add_handler(CallbackQueryHandler(on_plan_pick, pattern=r"^plan:"))
     app.add_handler(CallbackQueryHandler(on_model_pick, pattern=r"^model:"))
     app.add_handler(CallbackQueryHandler(on_model_pin, pattern=r"^modelpin:"))
     app.add_handler(CallbackQueryHandler(on_keys_pick, pattern=r"^keys:"))

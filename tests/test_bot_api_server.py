@@ -31,6 +31,9 @@ class CommandTest(unittest.TestCase):
             self.assertIsInstance(bot_api_server.command({"TELEGRAM_API_ID": bad, "TELEGRAM_API_HASH": "h"}), str)
 
 
+HASH = "api-hash-not-in-argv"
+
+
 class MainTest(unittest.TestCase):
     def test_dirs_700_and_exec_with_keys_in_env(self):
         with tempfile.TemporaryDirectory() as d:
@@ -39,7 +42,9 @@ class MainTest(unittest.TestCase):
             binary.write_text("#!/bin/sh\n")
             binary.chmod(0o755)
             env_file = Path(d) / ".env"
-            env_file.write_text("TELEGRAM_API_ID=5\nTELEGRAM_API_HASH=hh\n")
+            # Ключ длинный и с дефисом: «hh» встречалось в случайном имени
+            # временного каталога (/tmp/tmphh3m1x3w) и роняло проверку argv.
+            env_file.write_text(f"TELEGRAM_API_ID=5\nTELEGRAM_API_HASH={HASH}\n")
             calls = []
             with patch.object(bot_api_server, "WORK_DIR", work), \
                     patch.object(bot_api_server, "TEMP_DIR", work / "tmp"), \
@@ -52,8 +57,8 @@ class MainTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((work / "tmp").stat().st_mode), 0o700)
             path, argv, env = calls[0]
             self.assertEqual(path, str(binary))
-            self.assertEqual((env["TELEGRAM_API_ID"], env["TELEGRAM_API_HASH"]), ("5", "hh"))
-            self.assertNotIn("hh", " ".join(argv))
+            self.assertEqual((env["TELEGRAM_API_ID"], env["TELEGRAM_API_HASH"]), ("5", HASH))
+            self.assertNotIn(HASH, " ".join(argv))
 
     def test_no_binary_is_code_2(self):
         with tempfile.TemporaryDirectory() as d:

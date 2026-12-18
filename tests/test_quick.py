@@ -471,7 +471,7 @@ def _location_update(venue=None, forward=None):
 def test_location_goes_as_text(tmp_path):
     ctx = _ctx(tmp_path)
     update = _location_update(NS(title="Кафе  Зима", address="Улица 1"))
-    with patch.object(bot, "_task_touch", AsyncMock()), patch.object(bot, "_compose_add", return_value=None), \
+    with patch.object(bot, "_compose_add", return_value=None), \
             patch.object(bot, "_gather_reserve", return_value=None), \
             patch.object(bot, "_forward_note", return_value=""), \
             patch.object(bot, "_text_in_context", side_effect=lambda cfg, msg, t: t), \
@@ -528,7 +528,7 @@ def test_check_runs_read_only_once(tmp_path):
     data = markup.inline_keyboard[0][0].callback_data
     update, message = _query(data)
     message.edit_reply_markup = AsyncMock()
-    result = NS(text="🔎 Codex\n\nвсё верно", is_error=False)
+    result = NS(text="🔎 Codex\n\nвсё верно — и это тоже", is_error=False)
     typing = MagicMock()
     typing.return_value.__aenter__ = AsyncMock()
     typing.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -552,6 +552,8 @@ def test_check_runs_read_only_once(tmp_path):
         assert codex.await_args.kwargs["chat_key"].startswith("codexcheck:")
         assert "вопрос" in codex.await_args.args[1]
         send.assert_awaited_once()
+        # Ответ GPT без длинного тире, как ответ рана (ревизия повторов 09.12.2026, п. 1).
+        assert send.await_args.args[2] == "🔎 Codex\n\nвсё верно - и это тоже"
 
     asyncio.run(run())
     message.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
@@ -690,7 +692,7 @@ def test_forwarded_location_is_not_ivans(tmp_path):
     """Пересланная чужая геометка не подписывается «от Ивана»: иначе модель
     считает, что Иван сейчас там."""
     ctx = _ctx(tmp_path)
-    with patch.object(bot, "_task_touch", AsyncMock()), patch.object(bot, "_compose_add", return_value=None), \
+    with patch.object(bot, "_compose_add", return_value=None), \
             patch.object(bot, "_gather_reserve", return_value=None), \
             patch.object(bot, "_forward_note", return_value="[Переслано от: Аня]\n"), \
             patch.object(bot, "_text_in_context", side_effect=lambda cfg, msg, t: t), \

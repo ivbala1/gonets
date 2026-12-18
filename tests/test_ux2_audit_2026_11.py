@@ -281,8 +281,8 @@ class ToolNotesToFooterTests(unittest.TestCase):
 
 
 class FooterNotesTests(unittest.TestCase):
-    def _footer(self, result: ClaudeResult, notes: list[str], min_usd: float = 0.0):
-        cfg = SimpleNamespace(show_cost_footer=True, context_warn_tokens=0, cost_footer_min_usd=min_usd)
+    def _footer(self, result: ClaudeResult, notes: list[str], warn_tokens: int = 0):
+        cfg = SimpleNamespace(show_cost_footer=True, context_warn_tokens=warn_tokens)
         msg = SimpleNamespace(reply_text=AsyncMock())
         sent = asyncio.run(replies.send_cost_footer(cfg, SimpleNamespace(message=msg), result, notes=notes))
         return sent, msg.reply_text
@@ -298,13 +298,13 @@ class FooterNotesTests(unittest.TestCase):
 
     def test_notes_sent_for_cheap_answer(self) -> None:
         sent, reply = self._footer(ClaudeResult(text="ok", cost_usd=0.01, session_cost_usd=0.0),
-                                   ["✍️ x"], min_usd=0.5)
+                                   ["✍️ x"], warn_tokens=200_000)
         self.assertTrue(sent)
         self.assertEqual(reply.await_args.args[0], "✍️ x")
 
     def test_no_notes_cheap_answer_silent(self) -> None:
         sent, reply = self._footer(ClaudeResult(text="ok", cost_usd=0.01, session_cost_usd=1.0),
-                                   [], min_usd=0.5)
+                                   [], warn_tokens=200_000)
         self.assertFalse(sent)
         reply.assert_not_awaited()
 

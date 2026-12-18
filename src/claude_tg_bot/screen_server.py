@@ -544,6 +544,9 @@ header .why { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; whit
 button { font:inherit; border:0; border-radius:10px; padding:10px 12px; background:var(--btn);
   color:var(--fg); min-width:44px; }
 button.on { background:var(--on); color:#fff; }
+/* На телефоне всплывающей подписи нет: у ✋ подпись под значком, ширина и высота как у соседей. */
+#bdr { padding:4px 4px; line-height:1.2; }
+#bdr small { display:block; font-size:10px; line-height:1; margin-top:2px; }
 button.ok { background:var(--ok); color:#fff; flex:1; }
 button.no { background:var(--no); color:#fff; flex:1; }
 .row { display:flex; gap:6px; width:100%; }
@@ -575,7 +578,7 @@ body.ended .tools, body.ended #kbbar { display:none; }
     <button id="ben" title="Отправить: Enter на сайте">⏎</button>
     <button id="bup" title="Прокрутить вверх">▲</button>
     <button id="bdn" title="Прокрутить вниз">▼</button>
-    <button id="bdr" title="Тянуть (ползунок)">✋</button>
+    <button id="bdr" title="Тянуть (ползунок)">✋<small>тянуть</small></button>
     <button id="bzm" title="Масштаб">1x</button>
     <button id="bfull" title="Весь экран или только капча" style="display:none">⛶</button>
   </div>
@@ -791,7 +794,7 @@ body.ended .tools, body.ended #kbbar { display:none; }
   document.getElementById("bdn").onclick = () => wheel(300);
   document.getElementById("bdr").onclick = (e) => {
     drag = !drag;
-    e.target.classList.toggle("on", drag);
+    e.currentTarget.classList.toggle("on", drag);  // касание может прийтись на подпись
     wrap.classList.toggle("drag", drag);
   };
   document.getElementById("bfull").onclick = (e) => {

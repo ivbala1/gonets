@@ -334,7 +334,10 @@ async def _fetch_big(
             return None
         return got
     if bd.get("draining") or bd.get("stopping"):
-        await _say_or_edit(msg, status, _drain_text())
+        if _stop_first(ctx, msg):
+            await _say_or_edit(msg, status, _drain_text())
+        else:
+            await _quiet_edit(status, _("🗑 загрузка «{name}» отменена").format(name=label))
         return None
     if not cfg.telegram_api_id or not cfg.telegram_api_hash:
         await _say_or_edit(msg, status, _(
@@ -431,11 +434,20 @@ async def _end_cancelled(ctx: ContextTypes.DEFAULT_TYPE, msg: Any, status: Any, 
     """Единый выход отменённой загрузки. /cancel отвечает сам, здесь только
     статус «отменена»; остановка бота просит прислать файл заново (раньше
     это говорил _dispatch_to_claude, ревью 07.11.2026)."""
-    if ctx.application.bot_data.get("stopping"):
+    if ctx.application.bot_data.get("stopping") and _stop_first(ctx, msg):
         await _say_or_edit(msg, status, _(
             "⚠️ бот перезапускается, сообщение не ушло в Claude: повтори после рестарта"))
     else:
+        # /cancel или отказ уже дал флаш пачки склейки: статус без второго отказа.
         await _quiet_edit(status, _("🗑 загрузка «{name}» отменена").format(name=label))
+
+
+def _stop_first(ctx: ContextTypes.DEFAULT_TYPE, msg: Any) -> bool:
+    """Отвечать ли о перезапуске: при остановке отказ под сообщением даётся
+    один раз, его мог уже дать флаш пачки склейки (_b._stop_refusal_first)."""
+    if not ctx.application.bot_data.get("stopping"):
+        return True
+    return _b._stop_refusal_first(ctx.application, msg)
 
 
 def _drain_text() -> str:
@@ -551,7 +563,8 @@ async def _fetch_local(
     big = size is None or size > bigfile.BOT_API_MAX_BYTES
     size_text = bigfile.mb(size) if size else _("размер неизвестен")
     if big and (bd.get("draining") or bd.get("stopping")):
-        await _say(msg, _drain_text())
+        if _stop_first(ctx, msg):
+            await _say(msg, _drain_text())
         return None
     # Проверка draining выше и счёт работы без await между ними.
     if big:

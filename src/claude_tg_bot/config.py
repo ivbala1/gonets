@@ -164,7 +164,7 @@ def _validate_hook_settings(path: Path) -> None:
     if not path.exists():
         raise RuntimeError(
             f"hook settings file not found: {path}. "
-            "Approve-механизм не подключится — отказ стартовать (fail-closed)."
+            "Approve-механизм не подключится, отказ стартовать (fail-closed)."
         )
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -211,7 +211,7 @@ def _validate_hook_settings(path: Path) -> None:
     if not matchers_with_approve:
         raise RuntimeError(
             f"{path}: ни один PreToolUse entry не зовёт {HOOK_APPROVE_MODULE!r}. "
-            "Approve-мост не активен — отказ стартовать."
+            "Approve-мост не активен, отказ стартовать."
         )
 
     # Компилируем regex-matcher'ы. Claude Code сравнивает имя tool'а с matcher'ом
@@ -383,11 +383,11 @@ def _synthesize_project_prompt(key: str, spec: dict) -> str:
     lines = [
         f"Этот разговор идёт в Telegram-теме проекта «{name}». Вопросы могут "
         "касаться любой части проекта (архитектура, поддержка, регламенты, инфра "
-        "и т.п.) и меняться со временем — не сужай контекст под одну подтему."
+        "и т.п.) и меняться со временем; не сужай контекст под одну подтему."
     ]
     if docs:
         lines.append(
-            "Точка входа в контекст проекта (карта/индекс) — начни отсюда и "
+            "Точка входа в контекст проекта (карта/индекс): начни отсюда и "
             "дочитай под конкретный вопрос то, что релевантно:"
         )
         lines += [f"- {d}" for d in docs]
@@ -479,6 +479,11 @@ class Config:
     local_stt_python: str
     local_stt_model_dir: str
     local_stt_vad_model: str
+    # Локальная озвучка (Silero xenia и Kokoro, local_tts_worker.py): основной
+    # голос, OpenAI запасной. Пусто в интерпретаторе или каталоге = выключена.
+    local_tts_python: str
+    local_tts_model_dir: str
+    local_tts_en_voice: str
     telegram_text_limit: int
     telegram_caption_limit: int
     large_reply_as_file_threshold: int
@@ -590,9 +595,6 @@ class Config:
     # Мастерская помощника (проект Домового 22.10.2026): тема для долгой
     # работы. Её модель, усилие и пометка /scope по умолчанию, ответы фоновых
     # ранов бот пересылает в личку, карточки и передачу экрана показывает там.
-    # Строка цены только у ответов дороже этого (решение Ивана 22.10.2026: 21
-    # строка за полтора часа); 0 = у каждого, как раньше. Итог дня в /status.
-    cost_footer_min_usd: float = 0.0
     # Чаты, где субагент зовётся только с явной ролью цены (approval
     # _agent_role_refusal; чаты Домового, разбор 22.10.2026).
     agent_role_chat_keys: frozenset[str] = frozenset()
@@ -601,9 +603,6 @@ class Config:
     hangs_file: Path | None = None
     hangs_chat_keys: frozenset[str] = frozenset()
     workshop_chat_key: str = ""
-    # Карточка плана «✅ Делай план». С 03.11.2026 по умолчанию выключена: с
-    # 04.11.2026 без карточки и так идёт всё, кроме отправки людям; PLAN_CARDS=1 включает.
-    plan_cards: bool = False
     # Юнит сервера Telegram: из него корни файлов для проверки пути send_file
     # до карточки (outbound.path_refusal). None: проверки нет.
     telegram_mcp_unit: Path | None = None
@@ -612,7 +611,7 @@ class Config:
     # кроме рана поручения; в живом разговоре без карточки с 27.11.2026). Пусто: выключено.
     client_hosts: tuple[str, ...] = ()
     # Группа и тема «Новостей» (NEWS_TG_CHAT_ID, NEWS_TG_THREAD_ID): пометка
-    # агенту в теме и группа тем задач. None: не задано или не число.
+    # агенту в теме. None: не задано или не число.
     news_tg_chat_id: int | None = None
     news_tg_thread_id: int | None = None
     # Адрес сервера Bot API (TELEGRAM_BOT_API_URL, tg_api): облако или свой
@@ -629,8 +628,20 @@ class Config:
     # Тема хода перезапуска по заявке из лички (RESTART_CHAT_KEY, решение Ивана
     # 27.11.2026): «принята» и «перезапущен» туда, в личку только сбой. Пусто: личка.
     restart_chat_key: str = ""
+    # Тема «Ждёт меня» (WAIT_CHAT_KEY, решение Ивана 17.12.2026, wait_topic.py):
+    # карточка одобрения, не решённая за wait_note_sec, сигналом туда, сгоревшая
+    # записью с кнопками. Пусто: выключено.
+    wait_chat_key: str = ""
+    wait_note_sec: int = 180
+    # Настольная сессия, запущенная ботом (app_launch), получает вопрос об
+    # отправке в самом приложении, а не карточку в Telegram (APP_SESSION_ASK,
+    # решение Ивана 17.12.2026, approval._app_ask). Выключено: карточка.
+    app_session_ask: bool = False
     otklik_model: str = "sonnet"
     otklik_effort: str = "medium"
+    # Файл указаний владельца карточек (OTKLIK_RUN_RULES, решение Ивана
+    # 03.12.2026): входит в задание рана по ✅ (otklik.owner_rules). Пусто: без него.
+    otklik_run_rules: str = ""
 
     @property
     def primary_chat_id(self) -> int:
@@ -659,7 +670,7 @@ def background_chat_keys(cfg: Any) -> frozenset[str]:
 
 
 def bridge_url(cfg: Config, path: str) -> str:
-    """Адрес моста бота (`/approve`, `/restart`, `/task`). IPv6 (`::1`) в URL
+    """Адрес моста бота (`/approve`, `/restart`, `/event`). IPv6 (`::1`) в URL
     только в квадратных скобках, иначе httpx ругается InvalidURL; адрес уже в
     скобках второй раз не оборачивается. Имя или IPv4 как есть."""
     host = cfg.approve_http_host
@@ -790,7 +801,7 @@ def load_config(*, skip_hook_validation: bool = False) -> Config:
         os.environ.get("CLAUDE_CWD", "~")
     ).expanduser().resolve()
 
-    # По умолчанию — рядом с пакетом: .../claude-tg-bot/claude-hook-settings.json
+    # По умолчанию в корне бота: .../claude-tg-bot/config/claude-hook-settings.json
     hook_settings = paths.hook_settings()
 
     # Относительный путь и умолчание от корня бота (где pyproject.toml), а не
@@ -865,7 +876,7 @@ def load_config(*, skip_hook_validation: bool = False) -> Config:
     if approve_host not in LOOPBACK_HOSTS and not approve_secret:
         raise RuntimeError(
             f"APPROVE_HTTP_HOST={approve_host!r} не loopback, но APPROVE_SHARED_SECRET пуст. "
-            "Non-loopback bind требует обязательного secret — отказ стартовать."
+            "Non-loopback bind требует обязательного secret, отказ стартовать."
         )
 
     # Валидируем hook-файл прямо тут, до запуска бота. Если что-то не так —
@@ -896,6 +907,9 @@ def load_config(*, skip_hook_validation: bool = False) -> Config:
     local_stt_python = os.path.expanduser(os.environ.get("LOCAL_STT_PYTHON", "").strip())
     local_stt_model_dir = os.path.expanduser(os.environ.get("LOCAL_STT_MODEL_DIR", "").strip())
     local_stt_vad_model = os.path.expanduser(os.environ.get("LOCAL_STT_VAD_MODEL", "").strip())
+    local_tts_python = os.path.expanduser(os.environ.get("LOCAL_TTS_PYTHON", "").strip())
+    local_tts_model_dir = os.path.expanduser(os.environ.get("LOCAL_TTS_MODEL_DIR", "").strip())
+    local_tts_en_voice = os.environ.get("LOCAL_TTS_EN_VOICE", "af_heart").strip() or "af_heart"
     tg_text = _int_env("TELEGRAM_TEXT_LIMIT", 4000)
     tg_caption = _int_env("TELEGRAM_CAPTION_LIMIT", 1024)
     # Нулевые лимиты зацикливают разбиение ответа (ревью 12.10.2026).
@@ -956,8 +970,8 @@ def load_config(*, skip_hook_validation: bool = False) -> Config:
             raise RuntimeError(f"APPROVE_MCP_AUTO_ALLOW_REGEX invalid regex: {e}") from e
 
     # Persona: добавляется к системному промпту Claude на каждом run.
-    # Дефолт — <project_root>/telegram-persona.md. Если файла нет — пусто (no-op).
-    persona_file = paths.env_path("CLAUDE_TG_BOT_PERSONA_FILE", "telegram-persona.md")
+    # Дефолт — <project_root>/rules/telegram-persona.md. Если файла нет — пусто (no-op).
+    persona_file = paths.env_path("CLAUDE_TG_BOT_PERSONA_FILE", "rules/telegram-persona.md")
     persona_text = ""
     if persona_file.exists():
         try:
@@ -965,10 +979,10 @@ def load_config(*, skip_hook_validation: bool = False) -> Config:
         except OSError as e:
             print(f"[config] WARNING: не удалось прочитать persona {persona_file}: {e}", file=sys.stderr)
 
-    # Проекты для авто-скоупинга forum-тем по имени. Дефолт — projects.json в
-    # корне проекта (рядом с pyproject.toml). Файл env-специфичен (абсолютные
-    # пути на сервере), поэтому в репо лежит projects.example.json.
-    projects_file = paths.env_path("CLAUDE_TG_BOT_PROJECTS_FILE", "projects.json")
+    # Проекты для авто-скоупинга forum-тем по имени. Дефолт — config/projects.json
+    # от корня проекта (где pyproject.toml). Файл env-специфичен (абсолютные
+    # пути на сервере), поэтому в репо лежит config/projects.example.json.
+    projects_file = paths.env_path("CLAUDE_TG_BOT_PROJECTS_FILE", "config/projects.json")
     projects = load_projects(projects_file)
 
     # Idle-TTL сессии в часах (env), храним в секундах. 0/отрицательное = выкл.
@@ -1038,7 +1052,6 @@ def load_config(*, skip_hook_validation: bool = False) -> Config:
                 )
     codex_prefix = os.environ.get("CODEX_PREFIX", "gpt:").strip() or "gpt:"
     workshop_chat_key = _topic_key(os.environ.get("WORKSHOP_CHAT_KEY", ""))
-    plan_cards = _bool_env("PLAN_CARDS", False)
     if workshop_chat_key is None:
         print(f"[config] WARNING: WORKSHOP_CHAT_KEY={os.environ.get('WORKSHOP_CHAT_KEY')!r} не вида "
               "<chat>:<thread>, мастерская выключена", file=sys.stderr)
@@ -1054,6 +1067,11 @@ def load_config(*, skip_hook_validation: bool = False) -> Config:
         print(f"[config] WARNING: RESTART_CHAT_KEY={os.environ.get('RESTART_CHAT_KEY')!r} не вида "
               "<chat>:<thread>, ход перезапуска идёт в личку", file=sys.stderr)
         restart_chat_key = ""
+    wait_chat_key = _topic_key(os.environ.get("WAIT_CHAT_KEY", ""))
+    if wait_chat_key is None:
+        print(f"[config] WARNING: WAIT_CHAT_KEY={os.environ.get('WAIT_CHAT_KEY')!r} не вида "
+              "<chat>:<thread>, тема «Ждёт меня» выключена", file=sys.stderr)
+        wait_chat_key = ""
     limit_reserve_chats = frozenset(
         k.strip() for k in os.environ.get("CLAUDE_TG_LIMIT_RESERVE_CHATS", "").split(",") if k.strip()
     )
@@ -1086,6 +1104,9 @@ def load_config(*, skip_hook_validation: bool = False) -> Config:
         local_stt_python=local_stt_python,
         local_stt_model_dir=local_stt_model_dir,
         local_stt_vad_model=local_stt_vad_model,
+        local_tts_python=local_tts_python,
+        local_tts_model_dir=local_tts_model_dir,
+        local_tts_en_voice=local_tts_en_voice,
         telegram_text_limit=tg_text,
         telegram_caption_limit=tg_caption,
         large_reply_as_file_threshold=large_as_file,
@@ -1125,7 +1146,6 @@ def load_config(*, skip_hook_validation: bool = False) -> Config:
         approve_guarded_data_paths=approve_guarded_data_paths,
         approve_guarded_data_hint=guarded_hint,
         workshop_chat_key=workshop_chat_key,
-        plan_cards=plan_cards,
         telegram_mcp_unit=Path(unit).expanduser() if (unit := os.environ.get(
             "TELEGRAM_MCP_UNIT", "~/.config/systemd/user/telegram-mcp.service").strip()) else None,
         client_hosts=parse_client_hosts(os.environ.get("CLIENT_HOSTS", "")),
@@ -1138,12 +1158,15 @@ def load_config(*, skip_hook_validation: bool = False) -> Config:
         if os.environ.get("HANGS_FILE", "").strip() else None,
         hangs_chat_keys=frozenset(
             k.strip() for k in os.environ.get("HANGS_CHAT_KEYS", "").split(",") if k.strip()),
-        cost_footer_min_usd=_float_env("COST_FOOTER_MIN_USD", 0.0),
         workshop_model=os.environ.get("WORKSHOP_MODEL", "opus").strip(),
         workshop_effort=os.environ.get("WORKSHOP_EFFORT", "high").strip(),
         workshop_scope=os.environ.get("WORKSHOP_SCOPE", "").strip(),
         otklik_chat_key=otklik_chat_key,
         restart_chat_key=restart_chat_key,
+        wait_chat_key=wait_chat_key,
+        wait_note_sec=_int_env("WAIT_NOTE_SEC", 180),
+        app_session_ask=_bool_env("APP_SESSION_ASK", False),
         otklik_model=os.environ.get("OTKLIK_MODEL", "sonnet").strip(),
         otklik_effort=os.environ.get("OTKLIK_EFFORT", "medium").strip(),
+        otklik_run_rules=os.environ.get("OTKLIK_RUN_RULES", "").strip(),
     )

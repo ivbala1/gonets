@@ -38,13 +38,18 @@ EXIT_RESTART = 75
 
 REPO = paths.BOT_ROOT
 REQUEST_NAME = "restart_request.json"
+# Сбой перезапуска, о котором бот сказал в личке, пока ход заявок идёт в
+# служебной теме: до удавшегося перезапуска (mark_failed, take_failed).
+FAILED_NAME = "restart_failed.json"
+# Полный вывод последней сорванной проверки кода: в сообщении только хвост.
+VALIDATE_FAIL_NAME = "restart_validate_fail.log"
 # Неотслеживаемые файлы в счёт только здесь: новый модуль меняет код, а
 # черновик в корне или state/ нет. Правка отслеживаемого файла в счёт везде,
-# кроме документов: бот читает и файлы корня (ревью Opus 04.11.2026).
+# кроме документов: бот читает и файлы вне кода (ревью Opus 04.11.2026).
 CODE_PATHS = ("src", "tests", "pyproject.toml")
 # Коммит после заявки только в эти файлы заявку не отменяет: бот их не читает.
-# Список разрешённых, а не запрещённых путей: бот читает и файлы корня
-# (telegram-persona.md, claude-hook-settings.json), их коммит меняет работу
+# Список разрешённых, а не запрещённых путей: бот читает и файлы вне кода
+# (rules/telegram-persona.md, config/claude-hook-settings.json), их коммит меняет работу
 # так же, как код (ревью Codex и решение Ивана 04.11.2026).
 DOC_FILES = ("BACKLOG.md", "README.md")
 DOC_DIRS = ("docs/",)
@@ -79,6 +84,24 @@ def clear_request(state_dir: Path) -> None:
         request_path(state_dir).unlink()
     except FileNotFoundError:
         pass
+
+
+def mark_failed(state_dir: Path, alarm_key: str) -> None:
+    """Сбой ушёл в личку, а «перезапущен» уйдёт в служебную тему: запомнить,
+    чтобы об удавшемся перезапуске сказать и в личке (слово Ивана 02.12.2026:
+    «когда проблема уже решена, я об этом узнавал»)."""
+    jsonstore.write_json(state_dir / FAILED_NAME, {"alarm_chat_key": alarm_key, "at": int(time.time())})
+
+
+def take_failed(state_dir: Path) -> dict:
+    """Запись о сбое, снятая с диска; пусто, если сбоя не было."""
+    path = state_dir / FAILED_NAME
+    data = jsonstore.read_dict(path)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    return data
 
 
 def new_request(chat_key: str, reason: str, commit: str) -> dict:
@@ -219,12 +242,14 @@ def _tail(text: str, lines: int = 6) -> str:
 
 
 async def validate_code(repo: Path = REPO, python: str = sys.executable,
-                        timeout: float = VALIDATE_TIMEOUT_SEC) -> str:
+                        timeout: float = VALIDATE_TIMEOUT_SEC, keep: Path | None = None) -> str:
     """Отдельными процессами: импорт всех модулей, --check, тесты.
 
     Тесты через pytest: он берёт и unittest-классы, и pytest-функции, а
     unittest discover последние пропускал (ревью Codex 13.10.2026).
-    Пусто, если всё прошло, иначе короткая причина с хвостом вывода."""
+    Пусто, если всё прошло, иначе короткая причина с хвостом вывода; полный
+    вывод сорванного шага ложится в keep (02.12.2026: тест упал один раз, а
+    по шести строкам хвоста причину не найти)."""
     steps = [
         (_("импорт модулей"), [python, "-c", _IMPORT_CHECK]),
         (_("проверка конфигурации"), [python, "-m", "claude_tg_bot", "--check"]),
@@ -234,6 +259,11 @@ async def validate_code(repo: Path = REPO, python: str = sys.executable,
     for name, args in steps:
         rc, out = await _run(args, timeout, repo, env)
         if rc != 0:
+            if keep is not None:
+                try:
+                    jsonstore.write_text(keep, out)
+                except OSError:
+                    log.exception("restart validation output not kept (ignored)")
             return _("{name}: код {rc}\n{tail}").format(name=name, rc=rc, tail=_tail(out))
     return ""
 

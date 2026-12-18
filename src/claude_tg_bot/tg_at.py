@@ -14,6 +14,7 @@ from telegram.ext import Application, ContextTypes
 
 from .claude_runner import SessionStore
 from .config import Config, local_zone, now_local
+from .dashes import soften_dashes
 from .i18n import _
 from .replies import split_for_telegram
 
@@ -90,6 +91,8 @@ def schedule_later(app: Application, chat_key: str, chat_id: int, thread_id: int
     """Поставить повторную проверку агента обычной записью /at с пометкой
     later → (id или None, строка для футера). silent: назначил ран без звука,
     проверка тоже без звука."""
+    # Метка разбирается до замены тире в ответе, а текст виден в строке «позже».
+    about = soften_dashes(about)
     if hops > LATER_MAX_HOPS:
         return None, _("⏰ цепочка «позже» дошла до {n}, дальше по твоему слову").format(n=LATER_MAX_HOPS)
     delay = _parse_later_when(spec)
@@ -162,7 +165,6 @@ async def _at_fire_running(ctx: ContextTypes.DEFAULT_TYPE, data: dict) -> None:
         await _at_expired_note(ctx, data)
         return
     token = _b._SILENT_RUN.set(bool(data.get("silent")))
-    deal_token = _b._DEAL_ASKS.set(data.get("deal_asks") is True)
     # Шаг цепочки «позже»: маркер из ответа этого рана получит следующий.
     hops_token = _b._LATER_HOPS.set(_later_hops(data)) if data.get("later") else None
     try:
@@ -170,7 +172,6 @@ async def _at_fire_running(ctx: ContextTypes.DEFAULT_TYPE, data: dict) -> None:
     finally:
         if hops_token is not None:
             _b._LATER_HOPS.reset(hops_token)
-        _b._DEAL_ASKS.reset(deal_token)
         _b._SILENT_RUN.reset(token)
 
 
@@ -195,6 +196,24 @@ async def _at_fire_dispatch(ctx: ContextTypes.DEFAULT_TYPE, data: dict, store: S
     if drained and data["jid"] not in store.data:
         # Отложенное на перезапуск увезло новое сообщение темы или снял /cancel.
         return
+    pick = data.get("pick") if drained else None
+    pick_kwargs: dict = {}
+    queued: contextlib.AbstractContextManager = contextlib.nullcontext()
+    if pick is not None:
+        # Ответ кнопкой, отложенный на перезапуск: только в ту сессию, где был
+        # вопрос, и с правами ответа кнопкой (from_callback). Смену сессии,
+        # пока ответ ждёт тему, ловит сверка эпохи под замком.
+        if _b._drained_pick_stale(ctx, data["chat_key"], pick):
+            log.info("drained button answer refused: session changed jid=%s", data["jid"])
+            await ctx.bot.send_message(chat_id=data["chat_id"], message_thread_id=data["thread_id"],
+                                       text=_b._ask_pick_refusal(pick))
+            store.remove(data["jid"])  # после вести: сбой сети оставит её до следующего старта
+            return
+        # Вопрос другого рана, пока ответ ждёт тему, уходит без кнопок, как до
+        # рестарта (_ask_answer_queued): иначе второе нажатие дало бы второй ход.
+        queued = _b._ask_answer_queued(ctx, data["chat_key"], pick)
+        pick_kwargs = {"from_callback": True, "ask_ref": pick,
+                       "expect_epoch": _b._session_epoch(ctx, data["chat_key"])}
     # Слова самого Ивана, отложенные на перезапуск: пометка «⏰ отложенный
     # промпт» не нужна, о переносе он знает из ответа на своё сообщение.
     later = bool(data.get("later"))
@@ -221,26 +240,33 @@ async def _at_fire_dispatch(ctx: ContextTypes.DEFAULT_TYPE, data: dict, store: S
     rejected = raised = False
     try:
         expires_at = data.get("expires_at")
-        ref = {k: data[k] for k in ("event_id", "expires_at", "silent", "deal_asks")
+        ref = {k: data[k] for k in ("event_id", "expires_at", "silent")
                if data.get(k) is not None} or None
-        rejected = bool(await _b._dispatch_to_claude(
-            # Отложенное на перезапуск это сообщение Ивана: идёт с его правами
-            # («gpt:»), а не как фоновый /at.
-            update, ctx, prompt, send_voice_reply=drained and bool(data.get("voice")),
-            unattended=not drained,
-            on_run_start=lambda: store.remove(data["jid"]), deferred=True,
-            limit_retry=int(data.get("limit_retry") or 0),
-            # Срок события и под замком темы: задание могло ждать чужой ран.
-            # Отложенное на перезапуск: /cancel снимает запись, пока задание ждёт тему.
-            still_wanted=(lambda: float(expires_at) > time.time()) if expires_at is not None
-            else (lambda: data["jid"] in store.data) if drained else None,
-            event_ref=ref,
-            # Проверку назначил агент, а не Иван: метка для переноса лимитом.
-            read_only=later, step_note=step_note,
-            later_about=str(data.get("about") or "") if later else "", at_jid=data["jid"],
-        ))
+        with queued:
+            rejected = bool(await _b._dispatch_to_claude(
+                # Отложенное на перезапуск это сообщение Ивана: идёт с его правами
+                # («gpt:»), а не как фоновый /at.
+                update, ctx, prompt, send_voice_reply=drained and bool(data.get("voice")),
+                unattended=not drained,
+                on_run_start=lambda: store.remove(data["jid"]), deferred=True,
+                limit_retry=int(data.get("limit_retry") or 0),
+                # Срок события и под замком темы: задание могло ждать чужой ран.
+                # Отложенное на перезапуск: /cancel снимает запись, пока задание ждёт тему.
+                still_wanted=(lambda: float(expires_at) > time.time()) if expires_at is not None
+                else (lambda: data["jid"] in store.data) if drained else None,
+                event_ref=ref,
+                # Проверку назначил агент, а не Иван: метка для переноса лимитом.
+                read_only=later, step_note=step_note,
+                later_about=str(data.get("about") or "") if later else "", at_jid=data["jid"],
+                **pick_kwargs,
+            ))
     except Exception:
         raised = True  # отложенное Ивана ждёт следующего старта, а не пропадает молча
+        if not drained:
+            # Сбой вне рана (упала отправка в тему): иначе о нём только журнал.
+            from .tg_events import _topic_note
+            await _topic_note(ctx.application, data["chat_id"], data["thread_id"],
+                              _("отложенный запуск оборвался сбоем бота, смотри журнал бота"), False)
         raise
     finally:
         bd = ctx.application.bot_data

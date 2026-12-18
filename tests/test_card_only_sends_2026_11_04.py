@@ -1,6 +1,6 @@
-"""Режим plan, обдумывание задач и фоновые раны: решение Ивана 04.11.2026,
-замка «только чтение» нет, карточка только на отправку людям. Этап плана,
-обдумывание задачи с карточками, чтение по разбору danger.py удалены."""
+"""Карточка только на отправку людям (решение Ивана 04.11.2026): замка
+«только чтение» нет ни в живом, ни в фоновом ране. Перенесено 03.12.2026 из
+test_plan_stage.py, когда режим plan убрали вместе с `/plan`."""
 from __future__ import annotations
 
 import asyncio
@@ -19,7 +19,7 @@ from claude_tg_bot import approval  # noqa: E402
 
 
 class _HookBase(unittest.TestCase):
-    def _decide(self, tool_name: str, tool_input: dict, *, mode: str = "plan",
+    def _decide(self, tool_name: str, tool_input: dict, *, mode: str = "bypassPermissions",
                 unattended: bool = False) -> tuple[dict, AsyncMock]:
         with tempfile.TemporaryDirectory() as d:
             cfg = SimpleNamespace(
@@ -50,7 +50,7 @@ class _HookBase(unittest.TestCase):
 
 class NoReadLockTests(_HookBase):
     """Решение Ивана 04.11.2026: замка «только чтение» нет, карточка только на
-    отправку людям. Режим plan, фоновый ран и обдумывание ничего не запирают."""
+    отправку людям. Фоновый ран тоже ничего не запирает."""
 
     CALLS = (
         ("Bash", {"command": "rm -rf ~/src/x"}),
@@ -61,11 +61,11 @@ class NoReadLockTests(_HookBase):
         ("Monitor", {"command": "ls"}),
     )
 
-    def test_plan_mode_allows_everything_but_sends(self) -> None:
+    def test_live_run_allows_everything_but_sends(self) -> None:
         for tool, inp in self.CALLS:
             with self.subTest(tool=tool):
                 with patch.object(approval.audit, "write_event") as audit_write:
-                    out, card = self._decide(tool, inp, mode="plan")
+                    out, card = self._decide(tool, inp)
                 self.assertEqual(out["decision"], "allow")
                 card.assert_not_called()
                 self.assertEqual(audit_write.call_args.kwargs["decision"], "allow:default")
@@ -73,11 +73,11 @@ class NoReadLockTests(_HookBase):
     def test_background_run_allows_everything_but_sends(self) -> None:
         for tool, inp in self.CALLS:
             with self.subTest(tool=tool):
-                out, card = self._decide(tool, inp, mode="plan", unattended=True)
+                out, card = self._decide(tool, inp, unattended=True)
                 self.assertEqual(out["decision"], "allow")
                 card.assert_not_called()
 
-    def test_send_in_plan_mode_goes_to_card(self) -> None:
+    def test_send_goes_to_card(self) -> None:
         out, card = self._decide("mcp__telegram__send_message", {"chat_id": "@x", "message": "hi"})
         self.assertEqual(out["decision"], "deny")
         card.assert_called()

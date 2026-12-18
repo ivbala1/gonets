@@ -1,10 +1,4 @@
-"""Общая настройка тестов: сообщения бота по-русски, как в исходнике.
-
-Тексты бота тесты сверяют через `_()` (tests/texts.py), поэтому набор
-проходит на любом языке. CLAUDE_TG_BOT_TEST_LANG=en гоняет его по-английски:
-ловятся непереведённые строки и исключения от перевода (подстановки, разбор
-меток). Английский по умолчанию проверяет tests/test_i18n.py, задавая язык явно.
-"""
+"""Общая настройка тестов: сообщения бота по-русски, как в исходнике."""
 import os
 import sys
 from pathlib import Path
@@ -28,8 +22,10 @@ from claude_tg_bot import config, i18n  # noqa: E402
 
 assert config.BOT_ENV_FILE == i18n.ENV_FILE == paths.ENV_FILE, "модуль импортирован раньше conftest"
 
-i18n.set_language(os.environ.get("CLAUDE_TG_BOT_TEST_LANG", "ru"))
+i18n.set_language("ru")
 
 # Адрес Bot API из окружения процесса (агент, запущенный ботом, наследует его):
 # с ним подменённые httpx.post получали trust_env. Тест ставит свой адрес сам.
 os.environ["TELEGRAM_BOT_API_URL"] = ""
+# Команды с ПК, унаследованные от бота, не должны подменять файлы из тестов.
+os.environ.pop("SCRIPT_COMMANDS_FILE", None)

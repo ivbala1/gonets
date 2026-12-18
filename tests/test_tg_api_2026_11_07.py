@@ -286,10 +286,10 @@ def test_no_hand_built_bot_api_urls() -> None:
     assert bad == []
 
 
-# ---- bot-down-notify.py ----
+# ---- tools/bot-down-notify.py ----
 
 def _bot_down():
-    spec = importlib.util.spec_from_file_location("bot_down_notify", ROOT / "bot-down-notify.py")
+    spec = importlib.util.spec_from_file_location("bot_down_notify", ROOT / "tools" / "bot-down-notify.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

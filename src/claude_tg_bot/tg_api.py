@@ -4,7 +4,7 @@
 облако `https://api.telegram.org`. Свой сервер `telegram-bot-api` на ПК
 (BACKLOG, намерение 07.11.2026) включается одной строкой
 `TELEGRAM_BOT_API_URL=http://127.0.0.1:8081`: на него идут бот (PTB),
-notify, handoff, otklik, счёт, уведомление об остановке и bot-down-notify.py
+notify, handoff, otklik, счёт, уведомление об остановке и tools/bot-down-notify.py
 (последний без пакета, читает ту же строку .env сам). После `logOut` с облака
 запрос токеном в облако вернул бы бота туда, поэтому адрес нигде больше
 не пишется руками.

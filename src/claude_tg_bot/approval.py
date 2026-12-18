@@ -38,11 +38,12 @@ from aiohttp import web
 from telegram.error import NetworkError
 from telegram.ext import Application
 
-from . import audit, buttons, events, mailsend, otklik, outbound, paths, runs, serious, untrusted
+from . import audit, buttons, events, mailsend, otklik, outbound, paths, runs, serious, untrusted, wait_topic
 from .config import LOOPBACK_HOSTS, Config, background_chat_keys
 from .i18n import _, N_
 from .limits import clock
 from .outbound import _esc, _esc_truncate
+from .dashes import soften_dashes
 from .replies import is_unconfirmed, split_for_telegram, utf16_len
 
 log = logging.getLogger(__name__)
@@ -52,14 +53,6 @@ MULTIEDIT_PER_SIDE_CAP = 400
 # Потолок входа для difflib (символы на сторону): защита событийного цикла.
 DIFF_INPUT_CAP = 20000
 AUDIT_LOG_NAME = "audit.jsonl"
-
-
-# Карточка плана (шаг 2 карточек, решение Ивана 29.10.2026): текст плана во
-# входе карточки под этим ключом. Агент просит её командой скилла plan; права
-# выдаёт только нажатие «✅ Делай план», и только запросившему запуску (runs.py).
-PLAN_CARD_KEY = "_plan"
-# План целиком на одной карточке: Иван одобряет то, что прочёл.
-PLAN_TEXT_MAX = 2500
 
 
 @dataclass
@@ -77,7 +70,7 @@ class Pending:
     target_thread_id: int | None = None
     # Чат рана, если карточка показана не там (мастерская показывает в личке).
     origin_key: str = ""
-    # Запуск claude, который ждёт ответа (runs.py): разрешение на план выдаётся ему.
+    # Запуск claude, который ждёт ответа (runs.py).
     run_id: str = ""
     # Все причины карточки: необратимое на сервере заказчика (serious.Irreversible),
     # заголовок свой, а не «отправка людям» (отбор 27.11.2026).
@@ -94,6 +87,11 @@ class Pending:
     # сверяется с клавиатурой сообщения в нажатии, подмена подписи кнопки
     # даёт отказ (ревью 03.11.2026).
     card_keyboard: tuple = ()
+    # Пометка отклика («совпадает» или «возможен повтор»), посчитанная первой
+    # попыткой отправки карточки: повтор после таймаута видел бы отметку
+    # hold своей же первой попытки (ревью 09.12.2026, Н1). None: не считалась
+    # или hold не прошёл (тогда следующая попытка зовёт его снова).
+    otklik_repeat: bool | None = None
     # Сущности текста из ответа Telegram (entity_rows); None: ответа не было.
     card_entities: tuple | None = None
 
@@ -159,6 +157,10 @@ class ApprovalRegistry:
                 p.future.set_result(decision)
             out.append(p)
         return out
+
+    def pending(self) -> list[Pending]:
+        """Ждущие карточки (для /needed)."""
+        return list(self._items.values())
 
     @property
     def pending_count(self) -> int:
@@ -321,7 +323,7 @@ def _format_tool_body(tool_name: str, tool_input: dict[str, Any], session_id: st
         clipped = len(old_s) > cap or len(new_s) > cap
         if not diff:
             diff = (
-                _("(изменения за пределами первых {cap} символов — "
+                _("(изменения за пределами первых {cap} символов: "
                   "было {old_len}, стало {new_len})").format(
                     cap=cap, old_len=len(old_s), new_len=len(new_s))
                 if clipped else _("(нет текстовых изменений)")
@@ -536,7 +538,7 @@ def _curl_url_ok(url: str) -> bool:
 # Вызов скилла бота из его же venv: `<repo>/.venv/bin/python -m
 # claude_tg_bot.skills.<имя> [аргументы]`. Скиллы действуют только внутри
 # (темы группы бота, Dropbox), поэтому идут без карточки. Фоновые
-# раны разрешены целиком раньше, plan-режим ждёт ✅. Аргументы режет тот же
+# раны разрешены целиком раньше. Аргументы режет тот же
 # сегментный разбор (`;`, `>`, `$(`, `$VAR`).
 # Скилл с внешним действием (письмо клиенту, сообщение от имени Ивана) в
 # claude_tg_bot.skills не класть: он прошёл бы без карточки.
@@ -555,15 +557,14 @@ _MEMORY_CONFIG_RE = rf"{_HOME_RE}/\.agent-memory-config/?"
 # лимита, имя модели и вызов обёрткой ask.py. Обёртка сама ставит Codex
 # песочницу `--sandbox read-only` и других его флагов не принимает. С
 # 04.11.2026 прочие запуски Codex и правка скилла идут без карточки (карточка
-# только на отправку людям); список нужен этапу плана и обдумыванию задачи.
+# только на отправку людям); список нужен этапу плана.
 # Запрос к Codex только файлом прямо в state/2mind/ (туда Write без карточки,
 # `_whitelist_target_ok`): ответ и лог ask.py кладёт рядом с запросом, и
 # любой другой путь давал бы запись вне каталога (ревью Codex 14.10.2026).
 TWO_MIND_DIRNAME = "2mind"
 
 
-# Заявка на перезапуск бота из обдумывания темы задачи без карточки (решение
-# Ивана 04.11.2026). Сверка строки целиком, без разбора по сегментам и
+# Заявка на перезапуск бота из рана без карточки (решение Ивана 04.11.2026). Сверка строки целиком, без разбора по сегментам и
 # срезания хвостов (совет Codex 04.11): `;`, `$(…)`, переменные впереди и
 # лишние флаги не проходят. Причина в двойных кавычках без `$`, обратной
 # кавычки, `\` и `"` либо в одинарных. Относительный `.venv/bin/python` только
@@ -910,7 +911,7 @@ def _whitelist_target_ok(target: Path, state_dir: Path) -> bool:
     """Внутри репозитория бота без карточки пишутся только черновики памяти
     и запросы /2mind, что бы ни стояло в APPROVE_WHITELIST_PATHS. Правка кода бота (модуль
     скилла) плюс вызов скилла, который идёт без карточки, давали запуск
-    любого кода без ведома Ивана; правка `telegram-persona.md` и файлов
+    любого кода без ведома Ивана; правка `rules/telegram-persona.md` и файлов
     state/ (задания `/at` исполняются фоном без карточек) это закрепление
     чужих указаний. Ревью Codex 04.10.2026, решение Ивана 05.10.2026.
 
@@ -953,50 +954,6 @@ def _is_under_any(target: Path, allowed: frozenset[Path]) -> bool:
     return False
 
 
-_PLAN_SKILL = "claude_tg_bot.skills.plan"
-# Ровно одна форма: путь питона, модуль и текст в одинарных кавычках до конца
-# команды. Внутри одинарных кавычек оболочка ничего не раскрывает, перевод
-# строки и прочие связки вне кавычек не проходят (ревью Codex 29.10: shlex
-# принимал `скилл\nпрограмма` за четыре слова).
-_PLAN_CALL_RE = re.compile(
-    re.escape(str(_SKILL_PYTHON)) + " -m " + re.escape(_PLAN_SKILL) + r" '([^']*)'"
-)
-
-
-def _plan_request(tool_name: str, tool_input: dict[str, Any]) -> tuple[str, str] | None:
-    """Запрос карточки плана: ("ok", текст плана) или ("bad", причина отказа).
-    None: команда скилл плана не запускает.
-
-    Текст на карточке тот же, что получит скилл, и ничего, кроме скилла, не
-    исполняется (ревью Codex 29.10)."""
-    if tool_name != "Bash":
-        return None
-    command = str(tool_input.get("command", ""))
-    try:
-        words = shlex.split(command, comments=False)
-    except ValueError:
-        words = []
-    # Запуск модуля после снятия кавычек (`skills.pl""an` тоже он); упоминание
-    # в поиске или пути файла не запрос.
-    runs_module = any(w == "-m" + _PLAN_SKILL or (w == _PLAN_SKILL and i and words[i - 1] == "-m")
-                      for i, w in enumerate(words))
-    if not runs_module and not (not words and f"-m {_PLAN_SKILL}" in command):
-        return None
-    m = _PLAN_CALL_RE.fullmatch(command.strip())
-    if m is None:
-        return ("bad", _("карточку плана проси одной отдельной командой: {python} -m {skill} "
-                         "'<текст плана>', текст в одинарных кавычках без одинарной кавычки "
-                         "внутри, без других команд").format(python=_SKILL_PYTHON, skill=_PLAN_SKILL))
-    text = m.group(1).strip()
-    if not text:
-        return ("bad", _("план пуст: напиши, что сделаешь, где и чем проверишь"))
-    # Карточка не длиннее предела Telegram после экранирования HTML.
-    if len(text) > PLAN_TEXT_MAX or len(_esc(text)) > PLAN_TEXT_MAX + 1000:
-        return ("bad", _("план длиннее {n} знаков: сократи до главного (что, где, чем проверишь)")
-                .format(n=PLAN_TEXT_MAX))
-    return ("ok", text)
-
-
 def _whitelist_hit(tool_name: str, tool_input: dict[str, Any], cfg: Config) -> bool:
     target_path = _target_path(tool_name, tool_input)
     return (target_path is not None and _is_under_any(target_path, cfg.approve_whitelist_paths)
@@ -1015,14 +972,8 @@ async def send_approval_request(
     # session_id в hook payload не соответствует ни одной из активных сессий.
     chat_id = pending.target_chat_id if pending.target_chat_id is not None else cfg.primary_chat_id
     thread_id = pending.target_thread_id
-    plan = pending.tool_input.get(PLAN_CARD_KEY)
-    if isinstance(plan, dict):
-        text = (_("📋 <b>План</b>") + "\n\n" + _esc(str(plan.get("text") or "")) + "\n\n<i>"
-                + _("✅: остальные шаги этого запуска без карточек. Карточкой остаётся только "
-                    "отправка людям.") + "</i>")
-    else:
-        text = _format_tool_call(pending.tool_name, pending.tool_input, pending.session_id,
-                                 client=pending.client)
+    text = _format_tool_call(pending.tool_name, pending.tool_input, pending.session_id,
+                             client=pending.client)
     if pending.origin_key:
         head = (_("📨 <b>Отклики</b>") if pending.origin_key == getattr(cfg, "otklik_chat_key", "")
                 else _("🛠 <b>Мастерская</b>"))
@@ -1032,7 +983,7 @@ async def send_approval_request(
     except Exception:
         log.warning("otklik match for card failed", exc_info=True)
         match = None
-    if match is not None:
+    if match is not None and pending.otklik_repeat is None:
         repeat = otklik.already_sent(match)
         try:
             # Карточка с текстом взятого отклика: одно касание этого текста
@@ -1040,8 +991,14 @@ async def send_approval_request(
             repeat = await asyncio.to_thread(
                 otklik.hold, otklik.otklik_dir(cfg.state_dir),
                 str((match.get("attempt") or {}).get("chat") or ""), str(match.get("text") or "")) or repeat
+            pending.otklik_repeat = repeat
         except Exception:
             log.warning("otklik hold failed aid=%s", match.get("id"), exc_info=True)
+    elif match is not None:
+        # Повтор карточки: своя отметка hold не в счёт, а настоящая отправка
+        # тем временем (другая карточка того же текста) в счёт.
+        repeat = bool(pending.otklik_repeat) or match.get("status") == "sent"
+    if match is not None:
         if repeat:
             note = _("⚠️ <b>возможен повтор</b>: по отклику {id} «{title}» уже была отправка или карточка "
                      "отправки\nКуда в отклике: {channel}").format(
@@ -1068,11 +1025,6 @@ async def send_approval_request(
         {"text": "✅ Approve", "data": f"appr:{pending.approval_id}:allow"},
         {"text": "❌ Deny", "data": f"appr:{pending.approval_id}:deny"},
     ]]
-    if isinstance(plan, dict):
-        rows = [[
-            {"text": _("✅ Делай план"), "data": f"appr:{pending.approval_id}:allow"},
-            {"text": _("❌ Не надо"), "data": f"appr:{pending.approval_id}:deny"},
-        ]]
     if needs_full_view(pending.tool_input, pending.tool_name):
         rows.append([{"text": _("📄 Полностью"), "data": f"apprfull:{pending.approval_id}"}])
     kb = buttons.markup(rows)
@@ -1191,6 +1143,52 @@ async def _mark_card_timeout(application: Application, pending: Pending, chat_id
         log.exception("failed to mark timeout message")
 
 
+# Режимы, в которых ответ хука ask ставит вопрос человеку (проверено на
+# 2.1.352 в auto 17.12.2026); в остальных карточка в Telegram, как раньше.
+APP_ASK_MODES = ("auto", "default")
+APP_ASK = "ask:app"
+
+
+def _app_ask(cfg: Config, tool_name: str, card_input: dict, session_id: str | None,
+             permission_mode: str, approval_id: str) -> dict | None:
+    """Вместо карточки в Telegram вопрос в самом приложении (решение Ивана
+    17.12.2026: «если я веду диалог в настольной сессии, то мне не нужны
+    карточки в Телеграме»). Только сессии, которую бот сам запустил в
+    приложение (app_launch): ответ хука ask ставит её на вопрос Claude Code,
+    Иван отвечает там же, где ведёт разговор. Ответ боту не виден.
+    Что видит Иван (пробы 17.12.2026): вход инструмента MCP приложение
+    показывает целиком (адресат, текст с абзацами); причину хука не
+    показывает, а у Bash показывает описание команды, поэтому текст карточки
+    письма идёт туда (updated_input). В команду письма бот вписывает
+    `--approval <номер>`: билет письма кладётся до ответа и годится только
+    этому запуску (mailsend.write_ticket, bound).
+    В Telegram, как раньше (None): длинное (карточке нужна «📄 Полностью»: окно
+    описания малое, длинный вход MCP в приложении не проверен), письмо с
+    отсылкой к 📄 (вложений больше, чем названо), Bash не письмом (там вход
+    может заменить и другой хук, текст карточки потерялся бы) и всё остальное."""
+    if not getattr(cfg, "app_session_ask", False) or permission_mode not in APP_ASK_MODES or not session_id:
+        return None
+    if needs_full_view(card_input, tool_name):
+        return None
+    from . import app_launch  # импорт здесь: app_launch сам берёт из этого модуля
+    if app_launch.launched_record(cfg.state_dir, session_id) is None:
+        return None
+    answer = {"decision": "ask", "reason": _("отправку подтверждает Иван в этой сессии")}
+    if tool_name.startswith("mcp__"):
+        return answer
+    mail = card_input.get(outbound.MAILSEND_CARD_KEY)
+    if tool_name != "Bash" or not isinstance(mail, dict) or mail.get("warning"):
+        return None
+    # Без общего заголовка карточки: в окне описания видны первые строки,
+    # там должны стоять адресаты и тема.
+    text = card_plain_text(outbound.format_mailsend(mail, TRUNCATE_PAYLOAD))
+    command = outbound.mailsend_with_approval(str(card_input.get("command") or ""), approval_id)
+    if "📄" in text or command is None:
+        return None
+    command_input = {k: v for k, v in card_input.items() if k != outbound.MAILSEND_CARD_KEY}
+    return {**answer, "updated_input": {**command_input, "command": command, "description": text}}
+
+
 def warn_if_no_shared_secret(cfg: Config) -> bool:
     """Предупреждение в журнал при пустом APPROVE_SHARED_SECRET. Без секрета
     /approve и /event (с wake, то есть запуском агента) принимают запрос от
@@ -1222,6 +1220,11 @@ _SELF_RESTART_RES = (
     re.compile(r"\b(?:pkill|killall)\b[^;&|\n]*claude[-_]tg[-_]bot"),
     re.compile(r"\bkill\b[^;&|\n]*(?:claude[-_]tg[-_]bot|MainPID)"),
 )
+# Программы, которые команду из своих слов не исполняют: слово kill или
+# systemctl в шаблоне поиска и сообщении коммита рядом с путём бота не
+# остановка (ревью 09.12.2026, С2). Список, а не поиск kill среди программ:
+# `echo '…' | bash` и `bash -c "$(cat <<EOF …)"` исполняют текст (ревью Codex).
+_SEARCH_ONLY_PROGS = frozenset({"cd", "grep", "egrep", "fgrep", "rg", "git", "head", "tail", "wc"})
 SELF_RESTART_HINT = N_(
     "бот нельзя перезапускать или останавливать из его же рана: это оборвёт этот "
     "ран и чужие. Закоммить правку и подай заявку: "
@@ -1242,9 +1245,23 @@ def _self_restart_refusal(tool_name: str, tool_input: dict) -> str | None:
     if tool_name not in ("Bash", "Monitor"):
         return None
     command = str(tool_input.get("command") or "")
-    if any(r.search(command) for r in _SELF_RESTART_RES):
+    if any(r.search(command) for r in _SELF_RESTART_RES) and not _search_only(command):
         return _(SELF_RESTART_HINT)
     return None
+
+
+def _search_only(command: str) -> bool:
+    """Все программы команды из _SEARCH_ONLY_PROGS (с обёртками, `bash -c`,
+    heredoc оболочке и подстановками, serious._programs). Сбой разбора и
+    слишком длинная команда: нет, отказ как прежде."""
+    if len(command) > serious._LEX_BUDGET // 2:
+        return False
+    try:
+        progs = serious._programs(command)
+    except Exception:
+        log.exception("self-restart: command parse failed")
+        return False
+    return bool(progs) and all(name in _SEARCH_ONLY_PROGS for name, _args in progs)
 
 
 async def handle_approve(request: web.Request) -> web.Response:
@@ -1269,15 +1286,12 @@ async def handle_approve(request: web.Request) -> web.Response:
         return web.json_response({"error": "tool_name missing"}, status=400)
     if not isinstance(tool_input, dict):
         tool_input = {"_raw": tool_input}
-    # Вид карточки плана задаёт только бот: поле из входа агента отбрасывается
-    # (ревью Codex 29.10, как у outbound.MAILSEND_CARD_KEY).
-    tool_input = {k: v for k, v in tool_input.items() if k != PLAN_CARD_KEY}
 
     application: Application = request.app["application"]
     registry: ApprovalRegistry = request.app["registry"]
     session_targets: dict[str, tuple[int, int | None]] = request.app["session_targets"]
     audit_path = cfg.state_dir / AUDIT_LOG_NAME
-    # Сессия и запуск в каждой строке журнала: по ним меряются план и судья (шаг 3).
+    # Сессия и запуск в каждой строке журнала.
     run_id = runs.current(session_id)
     _audit = functools.partial(audit.write_event, session_id=session_id or "", run_id=run_id)
 
@@ -1302,7 +1316,7 @@ async def handle_approve(request: web.Request) -> web.Response:
         origin_key = ""
     # Чат рана (роль субагента, одно касание): у фоновой темы её ключ, а не личка показа.
     run_chat_key = origin_key or origin_chat_key(target_chat_id, target_thread_id)
-    # Unattended-раны (/at, /event wake, plan-режим): человека рядом нет, а
+    # Unattended-раны (/at, /event wake): человека рядом нет, а
     # текст мог прийти из внешнего события.
     unattended_sids: set[str] = application.bot_data.get("unattended_sids") or set()
     is_unattended = scheduled or (bool(session_id) and session_id in unattended_sids)
@@ -1327,10 +1341,9 @@ async def handle_approve(request: web.Request) -> web.Response:
             "decision": "deny",
             "reason": _("ран по внешнему событию (untrusted): разрешено только чтение"),
         })
-    # Субагенты (Task, Agent): решение здесь, до логики этапа плана, где
-    # неизвестный инструмент получил бы отказ, а бот сам разрешает там
-    # субагентов. После проверки чужого текста: его ран их не зовёт (проект
-    # Домового 22.10.2026, добавка А; ревью Codex п. 7).
+    # Субагенты (Task, Agent): решение здесь, по роли чата. После проверки
+    # чужого текста: его ран их не зовёт (проект Домового 22.10.2026, добавка А;
+    # ревью Codex п. 7).
     if tool_name in ("Task", "Agent"):
         # Чат рана: у мастерской адрес показа уже личка, её тема в origin_key.
         role_refusal = _agent_role_refusal(cfg, run_chat_key, tool_input)
@@ -1346,13 +1359,9 @@ async def handle_approve(request: web.Request) -> web.Response:
         return web.json_response({"decision": "allow", "reason": "agent"})
     # Перезапуск или остановка самого бота из его рана обрывает этот ран и
     # чужие (restart.py): отказ до всех автоаппрувов, с подсказкой про заявку.
-    # Запрос карточки плана только показывает текст: слова в нём не команды, и
-    # отказы по виду команды к нему не относятся (_plan_request проверил форму).
-    plan_req = _plan_request(tool_name, tool_input)
-    plan_call = plan_req is not None and plan_req[0] == "ok"
     # Заявка в допустимой форме ничего, кроме себя, не запускает: слова
     # `systemctl restart claude-tg-bot` в её причине не повод для отказа (ревью Codex 04.11).
-    self_stop = None if plan_call else _self_restart_refusal(tool_name, tool_input)
+    self_stop = _self_restart_refusal(tool_name, tool_input)
     if self_stop and tool_name == "Bash" and await asyncio.to_thread(
             _restart_request_ok, str(tool_input.get("command", "")), cwd):
         self_stop = None
@@ -1371,7 +1380,7 @@ async def handle_approve(request: web.Request) -> web.Response:
     # Общие данные (журнал и таблицы Домового) пишет только команда под
     # замком синхронизации: Write и Edit по ним отказ до всех автоаппрувов,
     # иначе правка пропадала при rebase или перетирала соседнюю сессию.
-    guarded = None if plan_call else _guarded_data_refusal(cfg, tool_name, tool_input, cwd)
+    guarded = _guarded_data_refusal(cfg, tool_name, tool_input, cwd)
     if guarded:
         aid = uuid.uuid4().hex[:12]
         log.info("approve deny aid=%s tool=%s target=%s (guarded data)", aid, tool_name, target_key)
@@ -1382,42 +1391,14 @@ async def handle_approve(request: web.Request) -> web.Response:
         return web.json_response({"decision": "deny", "reason": guarded})
     # Отправка от имени Ивана мимо всех автоаппрувов ниже: решает outbound.decide.
     sending = outbound.is_send(tool_name)
-    exec_sids: set[str] = application.bot_data.get("task_exec_sids") or set()
-    # Запрос карточки плана: раньше всех автоаппрувов, иначе вызов
-    # скилла прошёл бы без карточки (чат с автоаппрувом). Сам вызов прав
-    # не даёт; где план не положен, отказ с пояснением (ревью Codex 29.10).
-    plan_text = ""
-    if plan_req is not None:
-        why_not = ""
-        if plan_req[0] == "bad":
-            why_not = plan_req[1]
-        elif not cfg.plan_cards:
-            why_not = _("план не нужен: шаги идут без карточек, карточка только на отправку "
-                        "людям. Делай, что просил Иван")
-        elif not run_id or target is None or is_unattended:
-            why_not = _("карточка плана здесь не выдаётся (фоновый ран, этап плана или режим "
-                        "выключен): действуй по обычным правилам, карточка только на отправку людям")
-        elif (session_id in exec_sids
-              or _chat_auto_allowed(target, target_key, cfg.approve_auto_chat_keys)):
-            why_not = _("план не нужен: в этом чате действия уже разрешены")
-        if why_not:
-            aid = uuid.uuid4().hex[:12]
-            log.info("approve deny aid=%s tool=Bash (plan request: %s)", aid, why_not[:80])
-            await asyncio.to_thread(
-                _audit, audit_path, approval_id=aid, tool_name=tool_name,
-                tool_input=tool_input, decision="deny:plan-request",
-            )
-            return web.json_response({"decision": "deny", "reason": why_not})
-        plan_text = plan_req[1]
     # Письмо модулем mailsend: карточка отправки, как у Gmail MCP
     # (outbound.MAILSEND_CARD_KEY). Снимок письма считает только бот, поле из входа
     # агента отбрасывается.
     mail_kind, mail_info = "", None
     if tool_name == "Bash":
         tool_input = {k: v for k, v in tool_input.items() if k != outbound.MAILSEND_CARD_KEY}
-        if not plan_call:
-            mail_kind, mail_info = await asyncio.to_thread(
-                outbound.mailsend_check, str(tool_input.get("command", "")), cwd)
+        mail_kind, mail_info = await asyncio.to_thread(
+            outbound.mailsend_check, str(tool_input.get("command", "")), cwd)
         if mail_kind in ("card", "mention", "deny"):
             sending = True
     # Карточка только на отправку людям (решение Ивана 04.11.2026,
@@ -1426,10 +1407,9 @@ async def handle_approve(request: web.Request) -> web.Response:
     # вложенный агент, правка защиты и секрет без карточки; причина
     # отправки идёт карточкой мимо всех автоаппрувов ниже. Чужой текст,
     # перезапуск бота и общие данные решены выше и сюда не доходят. С
-    # 04.11.2026 замка «только чтение» нет нигде: ни в обдумывании задачи, ни в
-    # /plan (Write и Edit там не выполняет сам CLI), ни в проверке «позже».
+    # 04.11.2026 замка «только чтение» нет нигде, в проверке «позже» тоже.
     danger_why: set[str] = set()
-    if not sending and not plan_text:
+    if not sending:
         danger_why = await asyncio.to_thread(
             serious.send_reasons, tool_name, tool_input,
             client_hosts=getattr(cfg, "client_hosts", ()))
@@ -1442,7 +1422,7 @@ async def handle_approve(request: web.Request) -> web.Response:
     # Снимается, только когда других причин нет: иначе прежний путь (отказ фону,
     # карточка в живом) с полной причиной в журнале.
     # Живой здесь ран, начатый Иваном сейчас (live_sids ставит бот): не отклик
-    # по таймеру, не обдумывание задачи, не отложенное. Сбой самой проверки
+    # по таймеру, не отложенное. Сбой самой проверки
     # (serious.CheckFailed) пропуска не даёт.
     with_human = target is not None and not is_unattended
     poruch_sids: set[str] = application.bot_data.get("poruch_sids") or set()
@@ -1479,8 +1459,8 @@ async def handle_approve(request: web.Request) -> web.Response:
                                 tool_input=tool_input, decision="deny:app-launch-unattended")
         return web.json_response({"decision": "deny", "reason": _(
             "Сессию приложения из фонового рана не запускают и не возвращают: новую отложи "
-            "(app_launch add), запустит Иван кнопкой ▶️ в закреплённом списке; снятую "
-            "возвращает Иван кнопкой 🔄 там же, новую запись под неё не заводи")})
+            "(app_launch add), она придёт Ивану карточкой с кнопкой ▶️; снятую возвращает Иван "
+            "кнопкой 🔄 под вестью бота об остановке сессии, новую запись под неё не заводи")})
     # Отправка от имени Ивана: себе без карточки, отказ с причиной (пересылка,
     # письмо не уйдёт, фоновый ран, путь файла) или карточка мимо всех
     # автоаппрувов ниже (outbound.decide).
@@ -1506,7 +1486,7 @@ async def handle_approve(request: web.Request) -> web.Response:
             await asyncio.to_thread(_audit, audit_path, approval_id=aid, tool_name=tool_name,
                                     tool_input=tool_input, decision=verdict.audit)
             return web.json_response({"decision": verdict.decision, "reason": verdict.reason})
-    if (not sending and not plan_text and not danger_why
+    if (not sending and not danger_why
             # Запись в whitelist идёт своей веткой ниже, с заметкой «✍️» в футере хода.
             and not (with_human and _whitelist_hit(tool_name, tool_input, cfg))
             # Запись в память идёт своей веткой ниже, с уведомлением «💾 подаю в память».
@@ -1536,29 +1516,11 @@ async def handle_approve(request: web.Request) -> web.Response:
             decision="allow:chat-auto",
         )
         return web.json_response({"decision": "allow", "reason": "chat:auto"})
-    # Ран выполнения задачи после «Делай» Ивана: права выдаются этому рану, а
-    # не теме (bot.py ставит и снимает метку по sid). Отправка от
-    # имени Ивана и перезапуск бота идут своими путями выше и ниже (ревью
-    # Codex 15.10: опасный шаг получает свою карточку, остальное идёт).
-    if not sending and not straight and target is not None and session_id and session_id in exec_sids:
-        aid = uuid.uuid4().hex[:12]
-        log.info("approve auto-allow aid=%s tool=%s target=%s (task-exec)", aid, tool_name, target_key)
-        await asyncio.to_thread(
-            _audit,
-            audit_path,
-            approval_id=aid,
-            tool_name=tool_name,
-            tool_input=tool_input,
-            decision="allow:task-exec",
-        )
-        return web.json_response({"decision": "allow", "reason": "task:exec"})
-
     # Белый список путей: Write/Edit/MultiEdit/NotebookEdit без карточки и вне
     # него (allow:default выше, с 04.11.2026); в нём только отметка «✍️»
     # (строкой футера хода, без него сообщением; в фоновой теме только журнал)
-    # и запись allow:whitelist. Без отметки: чат с автоаппрувом и ран после
-    # «Делай» (allow:chat-auto, allow:task-exec выше), ран без человека и
-    # незнакомая сессия (allow:default).
+    # и запись allow:whitelist. Без отметки: чат с автоаппрувом
+    # (allow:chat-auto выше), ран без человека и незнакомая сессия (allow:default).
     whitelist = () if is_unattended or straight else cfg.approve_whitelist_paths
     if whitelist:
         target_path = _target_path(tool_name, tool_input)
@@ -1601,7 +1563,7 @@ async def handle_approve(request: web.Request) -> web.Response:
             return web.json_response({"decision": "allow", "reason": "whitelist"})
 
     # Запись в память: без карточки, с уведомлением «💾 подаю в память».
-    if tool_name == "Bash" and not is_unattended and not sending and not plan_text and not straight:
+    if tool_name == "Bash" and not is_unattended and not sending and not straight:
         cmd = str(tool_input.get("command", ""))
         calls = memory_write_auto_allowed(cmd, cfg.state_dir / MEMORY_DRAFTS_DIRNAME)
         if calls:
@@ -1660,8 +1622,32 @@ async def handle_approve(request: web.Request) -> web.Response:
         card_input = {**tool_input, outbound.MAILSEND_CARD_KEY: mail_info}
     elif mail_kind == "mention":
         card_input = {**tool_input, outbound.MAILSEND_CARD_KEY: {"warning": True}}
-    if plan_text:
-        card_input = {**tool_input, PLAN_CARD_KEY: {"text": plan_text}}
+    client_card = bool(danger_why) and all(isinstance(w, serious.Irreversible) for w in danger_why)
+    # Сессия, запущенная ботом в приложение: вопрос там же, без карточки.
+    app_answer = None
+    aid = uuid.uuid4().hex[:12]
+    if target is None and not origin_key:
+        try:
+            app_answer = await asyncio.to_thread(_app_ask, cfg, tool_name, card_input, session_id,
+                                                 permission_mode, aid)
+        except Exception:
+            log.exception("app ask failed, card goes to Telegram tool=%s", tool_name)
+    if app_answer is not None:
+        if mail_kind == "card":
+            # Билет письма до ответа: ответ Ивана в приложении боту не виден.
+            # Билет годится только запуску с номером, вписанным в показанную
+            # команду: после отказа та же отправка другой командой его не получит.
+            try:
+                await asyncio.to_thread(mailsend.write_ticket, cfg.state_dir, mail_info["digest"],
+                                        cfg.approve_shared_secret, aid, bound=True)
+            except OSError:
+                log.exception("mailsend ticket write failed aid=%s, card goes to Telegram", aid)
+                app_answer = None
+    if app_answer is not None:
+        log.info("approve ask in app aid=%s tool=%s sid=%s", aid, tool_name, (session_id or "?")[:8])
+        await asyncio.to_thread(_audit, audit_path, approval_id=aid, tool_name=tool_name,
+                                tool_input=tool_input, decision=APP_ASK, why=sorted(danger_why))
+        return web.json_response(app_answer)
     pending = registry.create(
         tool_name,
         card_input,
@@ -1670,7 +1656,7 @@ async def handle_approve(request: web.Request) -> web.Response:
         target_thread_id=target_thread_id,
         origin_key=origin_key,
         run_id=run_id,
-        client=bool(danger_why) and all(isinstance(w, serious.Irreversible) for w in danger_why),
+        client=client_card,
     )
     log.info("approve request aid=%s tool=%s sid=%s", pending.approval_id, tool_name, (session_id or "?")[:8])
     # 2-3 попытки: секундный лаг Telegram/502 не должен молча превращаться в
@@ -1682,8 +1668,7 @@ async def handle_approve(request: web.Request) -> web.Response:
     # такие). Поэтому ждём нажатия, как после удачной отправки. Карточке
     # отправки от имени Ивана нужен номер её сообщения (нажатие сверяется с
     # ним), ей прежний повтор.
-    needs_message_id = (outbound.is_send(tool_name) or outbound.MAILSEND_CARD_KEY in card_input
-                        or PLAN_CARD_KEY in card_input)
+    needs_message_id = outbound.is_send(tool_name) or outbound.MAILSEND_CARD_KEY in card_input
     send_started = time.monotonic()
     # getattr: в тестах cfg без срока, карточка тогда его не называет.
     wait_sec = getattr(cfg, "approve_timeout_sec", 0)
@@ -1729,12 +1714,16 @@ async def handle_approve(request: web.Request) -> web.Response:
         )
         return web.json_response({"decision": "deny", "reason": "telegram send failed"})
 
+    # Тема «Ждёт меня» (WAIT_CHAT_KEY): сигнал, если карточку не решат за
+    # WAIT_NOTE_SEC; «Вернуть» только разговору с известной сессией вне фоновой темы.
+    wait = wait_topic.watch(application, cfg, pending, returnable=target is not None and not origin_key)
     try:
         # Срок общий с отправкой: хук ждёт весь запрос approve_timeout_sec + 30
         # (hook_approve), а отправка с повторами занимает до полутора минут.
         left = cfg.approve_timeout_sec - (time.monotonic() - send_started)
         decision = await asyncio.wait_for(pending.future, timeout=max(left, 1.0))
     except asyncio.TimeoutError:
+        wait_topic.finish(wait, expired=True)
         registry.expire(pending.approval_id)
         await asyncio.to_thread(
             _audit,
@@ -1750,6 +1739,8 @@ async def handle_approve(request: web.Request) -> web.Response:
         # Причина агенту словами: когда повторять (проект 03.11.2026, п. 4).
         return web.json_response({"decision": "deny", "reason": _(CARD_TIMEOUT_HINT).format(
             mins=max(1, round(cfg.approve_timeout_sec / 60)))})
+    # Решена: ✅, ❌, подмена карточки, снятие /cancel и концом рана (resolve_by_session).
+    wait_topic.finish(wait, expired=False)
 
     # ✅ на карточке письма: билет на ровно это письмо (хеш снимка), его
     # гасит mailsend. Билет не записался, значит и разрешать нечего.
@@ -1761,23 +1752,13 @@ async def handle_approve(request: web.Request) -> web.Response:
         except OSError:
             log.exception("mailsend ticket write failed aid=%s", pending.approval_id)
             decision, reason = "deny", _("бот не записал одобрение письма")
-    # ✅ на карточке плана: разрешение запуску, который её ждал, если он ещё идёт.
-    plan_granted = ""
-    if decision == "allow" and plan_text:
-        if runs.grant_plan(session_id, pending.run_id, pending.approval_id, plan_text):
-            plan_granted = pending.approval_id
-        else:
-            decision, reason = "deny", _("запуск, просивший план, уже закончился")
-    elif plan_text:
-        runs.revoke_plan(pending.run_id)
     await asyncio.to_thread(
         _audit,
         audit_path,
         approval_id=pending.approval_id,
         tool_name=tool_name,
         tool_input=tool_input,
-        decision="allow:plan-card" if plan_granted else decision,
-        plan=plan_granted,
+        decision=decision,
         why=sorted(danger_why),
     )
     log.info("approve resolved aid=%s decision=%s", pending.approval_id, decision)
@@ -1853,8 +1834,8 @@ async def handle_event(request: web.Request) -> web.Response:
     silent = payload.get("silent", False)
     if not isinstance(silent, bool):
         return web.json_response({"error": "silent must be a JSON boolean"}, status=400)
-    # Вопросы рана становятся делами (опыт В1, docs/design-2026-10-26-v1.md):
-    # только явное "deal", иначе обычные карточки.
+    # Вопросы рана делами ("deal") убраны 03.12.2026 вместе с делами утра:
+    # значение принимается и ничего не меняет, вопросы идут обычными карточками.
     asks = payload.get("asks")
     if asks is not None and asks not in ("deal", "card"):
         return web.json_response({"error": "asks must be \"deal\" or \"card\""}, status=400)
@@ -1914,12 +1895,12 @@ async def _handle_event_admitted(
     принятого события передан задаче пробуждения (она снимет его сама).
     Пробуждение до ответа ложится на диск (events.py): рестарт между ответом
     и стартом рана его не теряет, повтор с тем же ключом не будит второй раз."""
-    notice = f"🔔 <b>{_esc(source)}</b>" + (f": {_esc(title)}" if title else "")
+    # Тире отправителя (Домовой, раны) в вести Ивану на дефис, как у notify;
+    # задание модели ниже без замены (BACKLOG 09.12.2026).
+    notice = f"🔔 <b>{_esc(soften_dashes(source))}</b>" + (f": {_esc(soften_dashes(title))}" if title else "")
     if text:
-        notice += f"\n{_esc_truncate(text, TRUNCATE_PAYLOAD)}"
+        notice += f"\n{_esc_truncate(soften_dashes(text), TRUNCATE_PAYLOAD)}"
     wake = application.bot_data.get("event_wake") if payload.get("wake") else None
-    # Проверено в handle_event; чужой текст делами не становится.
-    deal_asks = payload.get("asks") == "deal" and not untrusted
     prompt = str(payload.get("prompt") or "").strip() or (
         _("Внешнее событие от «{source}»: {title}\n\n{text}\n\n"
           "Сделай первичный разбор: что это, серьёзно ли, что проверить. "
@@ -1930,7 +1911,6 @@ async def _handle_event_admitted(
     if wake is not None and store is not None:
         rec = events.new_record(key=key, chat_id=chat_id, thread_id=thread_id, prompt=prompt, fresh=fresh,
                                 untrusted=untrusted, silent=silent, source=source, title=title, ttl=ttl,
-                                deal_asks=deal_asks,
                                 expires_at=expires_at, receiving=sends_notice,
                                 boot=application.bot_data.get("boot_id"))
         try:
@@ -2003,8 +1983,7 @@ async def _handle_event_admitted(
         # ссылку (сборщик может убить её на середине).
         tasks: set[asyncio.Task] = application.bot_data.setdefault("event_wake_tasks", set())
         task = asyncio.create_task(
-            wake(chat_id, thread_id, prompt, fresh, untrusted=untrusted, silent=silent, event_id=event_id,
-                 deal_asks=deal_asks))
+            wake(chat_id, thread_id, prompt, fresh, untrusted=untrusted, silent=silent, event_id=event_id))
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
@@ -2056,49 +2035,6 @@ async def handle_restart(request: web.Request) -> web.Response:
     return web.json_response(body, status=status)
 
 
-TASK_WORDS_MAX = 3000
-
-
-async def handle_task(request: web.Request) -> web.Response:
-    """Задача по словам Ивана из другого входа (Домовой, скилл task_new):
-    POST /task {"words": "...", "context": "...", "key": "...", "chat_key":
-    "...", "ask_id": N}. words: исходные слова Ивана, а не пересказ (ревью
-    Codex 15.10); context: пояснение Домового, справка; key: id запроса,
-    повтор с тем же key второй темы не заведёт; chat_key и ask_id: тема рана,
-    позвавшего task_new, и сообщение Ивана, на которое ответит строка итога
-    после закрытия (19.10.2026); to: id открытой задачи, тогда слова не
-    заводят новую, а добавляются в её тему (решение Ивана 19.10.2026). Ответ {"text": "Задача «N имя»: ссылка"} или причина
-    отказа. Auth как у /event: X-Approve-Token при заданном секрете, loopback."""
-    cfg: Config = request.app["cfg"]
-    if not _check_shared_secret(request, cfg):
-        return web.json_response({"error": "bad token"}, status=403)
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"error": "bad json"}, status=400)
-    if not isinstance(payload, dict):
-        return web.json_response({"error": "bad json"}, status=400)
-    words = str(payload.get("words") or "").strip()[:TASK_WORDS_MAX]
-    context = str(payload.get("context") or "").strip()[:TASK_WORDS_MAX]
-    key = re.sub(r"[^A-Za-z0-9_.-]", "", str(payload.get("key") or ""))[:64]
-    chat_key = str(payload.get("chat_key") or "")
-    if not re.fullmatch(r"-?\d{1,20}(:\d{1,12})?", chat_key):
-        chat_key = ""
-    ask = payload.get("ask_id")
-    ask_id = ask if isinstance(ask, int) and not isinstance(ask, bool) and 0 < ask < 2**53 else None
-    to = str(payload.get("to") or "")
-    if to and not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", to):
-        return web.json_response({"error": "bad task id"}, status=400)
-    if not words:
-        return web.json_response({"error": "words required"}, status=400)
-    application: Application = request.app["application"]
-    factory = application.bot_data.get("task_new")
-    if factory is None:
-        return web.json_response({"error": "tasks unavailable"}, status=503)
-    text = await factory(words, context, key, chat_key=chat_key, ask_id=ask_id, to=to)
-    return web.json_response({"text": text})
-
-
 def _browser_forgery_reason(method: str, content_type: str, host_header: str, bind_host: str) -> str:
     """Почему запрос похож на подделку из браузера (пусто = пропустить).
 
@@ -2146,6 +2082,5 @@ def build_aiohttp_app(
     app.router.add_post("/approve", handle_approve)
     app.router.add_post("/event", handle_event)
     app.router.add_post("/restart", handle_restart)
-    app.router.add_post("/task", handle_task)
     app.router.add_get("/health", handle_health)
     return app

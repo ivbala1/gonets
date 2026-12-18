@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,14 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from claude_tg_bot.i18n import _  # noqa: E402
 from tests.texts import msg_re  # noqa: E402
 from claude_tg_bot.skills.news_digest import __main__ as skill  # noqa: E402
-from claude_tg_bot.skills.news_digest import backlog as news_backlog  # noqa: E402
 from claude_tg_bot.skills.news_digest.core import (  # noqa: E402
     FEEDBACK_LABELS,
     INSTALL_RULE,
     Candidate,
     Item,
     State,
-    add_backlog_line,
     append_feedback,
     build_prompt,
     find_item_by_message,
@@ -34,7 +30,6 @@ from claude_tg_bot.skills.news_digest.core import (  # noqa: E402
     load_state,
     page_candidate,
     parse_answer,
-    parse_backlog_choice,
     parse_callback,
     parse_feed,
     parse_github_search,
@@ -136,6 +131,22 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([c.id for c in cands], ["gh:a/big"])
         self.assertIn("★500", cands[0].title)
 
+    def test_github_search_undated_passes_floor(self):
+        # 11.12.2026: репозиторий, набравший звёзды через месяц после создания,
+        # не должен отсекаться окном подборки в 7 дней.
+        payload = {"items": [{"full_name": "m/rising", "stargazers_count": 8800,
+                              "created_at": "2026-10-13T00:00:00Z"}]}
+        src = {"name": "gh-rising", "weight": "brief", "min_stars": 1000}
+        floor = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        dated = parse_github_search(payload, src)
+        self.assertEqual(select_new(dated, State(), floor, 10_000), [])
+        undated = parse_github_search(payload, {**src, "undated": True})
+        self.assertIsNone(undated[0].date)
+        # возраст и лицензия видны модели и без даты кандидата: на них стоит строка «минус»
+        self.assertIn("Создан: 2026-10-13", undated[0].body)
+        self.assertIn("Лицензия: нет", undated[0].body)
+        self.assertEqual([c.id for c in select_new(undated, State(), floor, 10_000)], ["gh:m/rising"])
+
     def test_hn_filter(self):
         payload = {"hits": [
             {"objectID": "1", "title": "Claude Code mods are here", "points": 900, "url": "https://x/1"},
@@ -152,6 +163,15 @@ class SelectTests(unittest.TestCase):
         cands = [_cand(1), _cand(2, "brief", 0.1), _cand(3, "focus", 2), _cand(4, "focus", 30)]
         picked = select_new(cands, state, NOW - timedelta(days=7), 100_000)
         self.assertEqual([c.id for c in picked], ["s:3", "s:2"])
+
+    def test_wide_waits_before_brief_on_budget(self):
+        # 16.12.2026: ленты для интереса (wide) не вытесняют пункты по инструментам,
+        # даже свежие и даже против brief без даты (страницы о новых моделях).
+        undated = _cand(1, "brief", body="x" * 1000)
+        undated.date = None
+        cands = [_cand(2, "wide", 0.1, body="x" * 1000), undated, _cand(3, "brief", 3, body="x" * 1000)]
+        picked = select_new(cands, State(), NOW - timedelta(days=7), 2500)
+        self.assertEqual([c.id for c in picked], ["s:3", "s:1"])
 
     def test_budget_leaves_rest_for_tomorrow(self):
         cands = [_cand(i, body="x" * 1000) for i in range(5)]
@@ -187,8 +207,9 @@ class AnswerTests(unittest.TestCase):
     def test_feedback_goes_into_prompt(self):
         prompt = build_prompt("профиль", "", [_cand(1)], NOW, "2026-10-08", ["- мимо: Скучное (hn)"])
         taste = _("## Отзывы владельца на прошлые подборки (свежие сверху)\n"
-                  "«мимо» значит не нужно, «в список» значит отложил поставить. Это примеры вкуса: "
-                  "не бери похожее на «мимо», ищи похожее на «в список», но не делай выводов по одному случаю.\n")
+                  "«подробнее» значит захотел подробностей: ищи похожее. В старых отзывах ещё есть «мимо» "
+                  "(не нужно, похожее не бери) и «в список» (отложил поставить, ищи похожее). "
+                  "Это примеры вкуса: не делай выводов по одному случаю.\n")
         self.assertIn(taste, prompt)
         self.assertIn("- мимо: Скучное (hn)", prompt)
         self.assertNotIn(taste, build_prompt("профиль", "", [_cand(1)], NOW, "2026-10-08"))
@@ -209,17 +230,29 @@ class AnswerTests(unittest.TestCase):
         self.assertEqual(name(""), "")
         self.assertEqual(name("**Версия** Immich"), "Версия Immich")
 
+    def test_world_kind_kept_and_last(self):
+        # Технологии и открытия (Иван 03.12.2026) идут своим видом после пунктов по инструментам.
+        raw = json.dumps({"items": [
+            {"kind": "world", "refs": ["c1"], "title": "Аккумулятор"},
+            {"kind": "tools", "refs": ["c2"], "title": "Claude Code"},
+            {"kind": "нечто", "refs": ["c3"], "title": "Мод"},
+        ]})
+        items = parse_answer(raw, [_cand(1), _cand(2), _cand(3)])
+        self.assertEqual([i.kind for i in items], ["tools", "try", "world"])
+        self.assertTrue(render_item(items[2]).startswith("🔭"))
+
     def test_prompt_asks_short_task_name(self):
         prompt = build_prompt("профиль", "", [_cand(1)], NOW, "2026-10-08")
         self.assertIn(_("Ответь только JSON без пояснений вокруг:\n"
-                        '{"items": [{"kind": "tools" или "try", "refs": ["c1"], "title": "что это, до 60 знаков", '
+                        '{"items": [{"kind": "tools", "try" или "world", "refs": ["c1"], "title": "что это, до 60 знаков", '
                         '"text": "что появилось, до 200 знаков", "how": "как применить у владельца, до 150 знаков", '
                         '"detail": "необязательно: подробности, до 300 знаков", '
-                        '"task": "имя задачи внедрения у владельца для названия темы, 1-3 слова, до 24 знаков, по-русски, '
+                        '"task": "имя задачи внедрения у владельца для названия сессии, 1-3 слова, до 24 знаков, по-русски, '
                         'понятно без контекста, например «Секреты с телефона»"}]}\n'
                         "Лимиты длины жёсткие: читают с телефона. В how не пересказывай text, в detail не повторяй ни то, ни другое: "
                         "там то, что нужно для решения (версия, где включается, чем ставится, оговорки), или пусто.\n"
-                        'kind "tools": новое в том, чем он уже пользуется; "try": репозиторий, плагин, мод, который стоит поставить. '
+                        'kind "tools": новое в том, чем он уже пользуется; "try": репозиторий, плагин, мод, который стоит поставить; '
+                        '"world": важные новости IT, безопасности, ИИ, технологий и космоса по пункту 7. '
                         'Порядок пунктов: сначала самое полезное. Полезного нет: {"items": []}.\n\n'), prompt)
         self.assertNotIn("до 40 знаков", prompt)
 
@@ -257,29 +290,24 @@ class MessageTests(unittest.TestCase):
         self.assertNotIn("\u2014", html_text)
 
     def test_render_states(self):
-        self.assertTrue(render_item(self.ITEM, "saved", "Свод").endswith(_("📌 в бэклоге: {where}").format(where="Свод")))
-        self.assertTrue(render_item(self.ITEM, "busy").endswith(_("📌 выбираю бэклог…")))
         self.assertTrue(render_item(self.ITEM, "work", "https://t.me/c/1/2?a&b").endswith(
             _('🛠 в работе: <a href="{link}">тема задачи</a>').format(link="https://t.me/c/1/2?a&amp;b")))
         self.assertTrue(render_item(self.ITEM, "work", "задача закрыта: <сделано>").endswith(
             "🛠 задача закрыта: &lt;сделано&gt;"))
-        self.assertEqual(render_item(self.ITEM, "skipped"), "✖ <s>Claude Code &lt;2.1.292&gt;</s>")
         bare = Item(2, "try", "Мод", "", "", "https://e.x/2", "gh")
         self.assertEqual(render_item(bare), '🧩 <b><a href="https://e.x/2">Мод</a></b>')
 
     def test_buttons_by_state_and_callback(self):
         (row,) = item_buttons(self.ITEM, "202610080900")
-        self.assertEqual([b["text"] for b in row], [_("📌 В список"), _("🛠 В работу"), _("✖ Мимо")])
-        for b in row:
-            self.assertLessEqual(len(b["data"].encode()), 64)
-        self.assertEqual(parse_callback(row[0]["data"]), ("202610080900", 1, "p"))
-        self.assertEqual(parse_callback(row[1]["data"]), ("202610080900", 1, "w"))
-        self.assertEqual(parse_callback(row[2]["data"]), ("202610080900", 1, "x"))
+        # Одна кнопка «В работу» (решение Ивана 03.12.2026), и пока идёт запуск.
+        self.assertEqual([b["text"] for b in row], [_("🔍 Подробнее")])
+        self.assertLessEqual(len(row[0]["data"].encode()), 64)
+        self.assertEqual(parse_callback(row[0]["data"]), ("202610080900", 1, "w"))
+        self.assertEqual(item_buttons(self.ITEM, "202610080900", "starting"), [row])
         self.assertEqual(item_buttons(self.ITEM, "202610080900", "work"), [])
-        (undo,) = item_buttons(self.ITEM, "202610080900", "skipped")
-        self.assertEqual(parse_callback(undo[0]["data"]), ("202610080900", 1, "u"))
-        self.assertEqual(item_buttons(self.ITEM, "202610080900", "saved"), [])
-        self.assertEqual(item_buttons(self.ITEM, "202610080900", "busy"), [])
+        # Старые кнопки разбираются, чтобы бот ответил отказом, а не молчал.
+        for action in "pxu":
+            self.assertEqual(parse_callback(f"news:202610080900:1:{action}"), ("202610080900", 1, action))
         self.assertIsNone(parse_callback("news:202610080900:1:t"))  # старая «Прикрутить»
         self.assertIsNone(parse_callback("news:../../etc:1:p"))
 
@@ -319,352 +347,6 @@ class MessageTests(unittest.TestCase):
             last = (base / "last.md").read_text()
             self.assertIn(_("## Отправлено\n\n{items}").format(items=_("ничего")), last)
             self.assertNotIn(unsent, last)
-
-    def test_backlog_same_page_url_different_items(self):
-        # у новостей со страницы адрес общий: дубль это пара «заголовок и адрес»
-        a = Item(1, "try", "Мод A", "", "как", "https://github.com/x/catalog", "mods-catalog")
-        b = Item(2, "try", "Мод B", "", "как", "https://github.com/x/catalog", "mods-catalog")
-        short = Item(3, "try", "Мод A", "", "как", "https://github.com/x/cat", "gh")
-        text = "# Бэклог\n"
-        for it in (a, b, short):
-            text = add_backlog_line(text, it, "2026-10-08")
-            self.assertIsNotNone(text)
-        self.assertIsNone(add_backlog_line(text, a, "2026-10-09"))
-        self.assertEqual(len([ln for ln in text.splitlines() if ln.startswith("- **")]), 3)
-
-    def test_backlog_line_goes_to_end_of_news_section(self):
-        current = "# Бот: бэклог\n\n## Из новостей\n\nвступление\n\n- **старый**\n\n## Принято\n\n- x\n"
-        text = add_backlog_line(current, self.ITEM, "2026-10-08")
-        lines = text.splitlines()
-        new = "- **2026-10-08 Claude Code <2.1.292>.** Разведчики дешевле. https://e.x/1?a=1&b=2"
-        self.assertEqual(lines[lines.index("- **старый**") + 1], new)
-        self.assertEqual(lines[-1], "- x")
-        self.assertEqual(text.count("## Из новостей"), 1)
-
-    def test_backlog_section_created_when_missing(self):
-        text = add_backlog_line("# Свод: бэклог\n\n## Со сроком\n\n- a\n", self.ITEM, "2026-10-08")
-        self.assertTrue(text.endswith("https://e.x/1?a=1&b=2\n"))
-        self.assertLess(text.index("- a"), text.index("## Из новостей"))
-
-    def test_backlog_choice_only_known_keys(self):
-        keys = {"bot", "svod"}
-        self.assertEqual(parse_backlog_choice('{"project": "svod", "why": "роутер"}', keys), ("svod", "роутер"))
-        self.assertEqual(parse_backlog_choice('ok {"project": "../etc", "why": "x"}', keys), (None, "x"))
-        # Копия JSON в хвосте (W47 Домового) не теряет выбор.
-        self.assertEqual(parse_backlog_choice(
-            '{"project": "svod", "why": "р"}\n<invoke>{"project": "svod", "why": "р"}</invoke>', keys), ("svod", "р"))
-        self.assertEqual(parse_backlog_choice('{"project": "none", "why": "не моё"}', keys), (None, "не моё"))
-        self.assertEqual(parse_backlog_choice("мусор", keys), (None, ""))
-
-    def test_backlog_commit_new_file_and_dirty(self):
-        import subprocess
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, locks = Path(d) / "repo", Path(d) / "origin.git", Path(d) / "locks"
-            subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
-            subprocess.run(["git", "clone", "-q", str(origin), str(repo)], check=True, capture_output=True)
-            # бэклог коммитит только в main: ветка не от init.defaultBranch машины
-            subprocess.run(["git", "-C", str(repo), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
-            for k, v in (("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")):
-                subprocess.run(["git", "-C", str(repo), "config", k, v], check=True)
-            (repo / "other.txt").write_text("чужая правка\n")
-            subprocess.run(["git", "-C", str(repo), "add", "other.txt"], check=True)
-            # пустой сервер: своей ветки на нём нет, отправлять не с чем сверить
-            filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", locks)
-            self.assertEqual((filed.status, filed.note), ("added", _("закоммичено, не отправлено")))
-            text = (repo / "BACKLOG.md").read_text()
-            self.assertTrue(text.startswith("# Проект: бэклог\n\n**Разобрать в приоритете:**"))
-            log = subprocess.run(["git", "-C", str(repo), "show", "--stat", "--format=", "HEAD"],
-                                 capture_output=True, text=True).stdout
-            self.assertIn("BACKLOG.md", log)
-            self.assertNotIn("other.txt", log)  # чужое из индекса в коммит не попало
-            remote = subprocess.run(["git", "-C", str(origin), "log", "--oneline"], capture_output=True, text=True).stdout
-            self.assertEqual(remote, "")
-            self.assertEqual(news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-09", locks).status, "dup")
-            (repo / "BACKLOG.md").write_text(text + "ручная строка\n")
-            other = Item(2, "try", "Мод", "", "как", "https://e.x/2", "gh")
-            filed = news_backlog.write_and_commit(repo, "Проект", other, "2026-10-09", locks)
-            self.assertEqual(filed.status, "added")
-            self.assertEqual(filed.note, _("не закоммичено: в BACKLOG.md были чужие правки"))
-            self.assertIn("ручная строка", (repo / "BACKLOG.md").read_text())
-
-    def test_backlog_does_not_push_foreign_commit(self):
-        # push только когда не на сервере ровно свой коммит (проект шага 3, 1.8)
-        import subprocess
-
-        def git(repo: Path, *args: str) -> str:
-            return subprocess.run(["git", "-C", str(repo), *args], check=True,
-                                  capture_output=True, text=True).stdout.strip()
-
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, locks = Path(d) / "repo", Path(d) / "origin.git", Path(d) / "locks"
-            subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
-            subprocess.run(["git", "clone", "-q", str(origin), str(repo)], check=True, capture_output=True)
-            git(repo, "symbolic-ref", "HEAD", "refs/heads/main")
-            for k, v in (("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")):
-                git(repo, "config", k, v)
-            (repo / "a.txt").write_text("1\n")
-            git(repo, "add", "a.txt")
-            git(repo, "commit", "-qm", "начало")
-            git(repo, "push", "-q", "-u", "origin", "HEAD")
-            branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-            server = git(origin, "rev-parse", branch)
-            (repo / "a.txt").write_text("2\n")
-            git(repo, "commit", "-qam", "чужой неотправленный")
-            filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", locks)
-            self.assertEqual((filed.status, filed.note), ("added", _("закоммичено, не отправлено")))
-            self.assertIn("Бэклог:", git(repo, "log", "-1", "--format=%s"))
-            self.assertEqual(git(origin, "rev-parse", branch), server)
-            git(repo, "push", "-q")  # чужой ушёл, дальше свой коммит один
-            other = Item(2, "try", "Мод", "", "как", "https://e.x/2", "gh")
-            filed = news_backlog.write_and_commit(repo, "Проект", other, "2026-10-09", locks)
-            self.assertEqual((filed.status, filed.note), ("added", ""))
-            self.assertEqual(git(origin, "rev-parse", branch), git(repo, "rev-parse", "HEAD"))
-
-    @staticmethod
-    def _pushed_repo(d: str):
-        """Клон с bare-сервером и одним отправленным коммитом: (repo, origin, git, ветка)."""
-        import subprocess
-
-        def git(repo: Path, *args: str) -> str:
-            return subprocess.run(["git", "-C", str(repo), *args], check=True,
-                                  capture_output=True, text=True).stdout.strip()
-
-        repo, origin = Path(d) / "repo", Path(d) / "origin.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
-        subprocess.run(["git", "clone", "-q", str(origin), str(repo)], check=True, capture_output=True)
-        git(repo, "symbolic-ref", "HEAD", "refs/heads/main")
-        for k, v in (("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")):
-            git(repo, "config", k, v)
-        (repo / "a.txt").write_text("1\n")
-        git(repo, "add", "a.txt")
-        git(repo, "commit", "-qm", "начало")
-        git(repo, "push", "-q", "-u", "origin", "HEAD")
-        return repo, origin, git, git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-
-    def test_backlog_does_not_push_commit_from_other_server_branch(self):
-        # Чужой коммит уже на сервере в ветке feature, но не в main: счёт от
-        # всех ссылок сервера его не видел, и push увозил его в main (ревью 14.10).
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, git, branch = self._pushed_repo(d)
-            server = git(origin, "rev-parse", branch)
-            git(repo, "checkout", "-qb", "feature")
-            (repo / "a.txt").write_text("2\n")
-            git(repo, "commit", "-qam", "черновик ветки")
-            git(repo, "push", "-q", "origin", "feature")
-            git(repo, "checkout", "-q", branch)
-            git(repo, "merge", "-q", "--ff-only", "feature")
-            filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", Path(d) / "locks")
-            self.assertEqual((filed.status, filed.note), ("added", _("закоммичено, не отправлено")))
-            self.assertEqual(git(origin, "rev-parse", branch), server)
-
-    def test_backlog_pushes_only_checked_commit(self):
-        # Соседняя сессия коммитит сразу после проверки: уходит ровно
-        # проверенный свой коммит, её коммит остаётся неотправленным (ревью 14.10).
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, git, branch = self._pushed_repo(d)
-            real = news_backlog._git
-
-            def racing(path, *args, **kw):
-                proc = real(path, *args, **kw)
-                if args[:1] == ("rev-list",):
-                    (repo / "a.txt").write_text("соседняя\n")
-                    git(repo, "commit", "-qam", "чужой коммит соседней сессии")
-                return proc
-
-            with patch.object(news_backlog, "_git", racing):
-                filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", Path(d) / "locks")
-            self.assertEqual((filed.status, filed.note), ("added", ""))
-            self.assertEqual(git(origin, "log", "-1", "--format=%s", branch), "Бэклог: Claude Code <2.1.292> (из новостей)")
-            self.assertEqual(git(origin, "rev-parse", branch), git(repo, "rev-parse", "HEAD~1"))
-            self.assertEqual(git(repo, "rev-list", "--count", "@{u}..HEAD"), "1")
-
-    def test_backlog_does_not_push_foreign_commit_on_top_of_own(self):
-        # Соседняя сессия сразу после своего коммита отправила его и
-        # закоммитила свой поверх: проверка по текущему HEAD отправляла её
-        # коммит (ревью Codex 14.10, №4)
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, git, branch = self._pushed_repo(d)
-            real = news_backlog._git
-
-            def racing(path, *args, **kw):
-                proc = real(path, *args, **kw)
-                if args[:1] == ("update-ref",):
-                    git(repo, "push", "-q")
-                    (repo / "a.txt").write_text("соседняя\n")
-                    git(repo, "commit", "-qam", "чужой коммит соседней сессии")
-                return proc
-
-            with patch.object(news_backlog, "_git", racing):
-                filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", Path(d) / "locks")
-            self.assertEqual((filed.status, filed.note), ("added", _("закоммичено, не отправлено")))
-            self.assertEqual(git(origin, "log", "-1", "--format=%s", branch), "Бэклог: Claude Code <2.1.292> (из новостей)")
-            self.assertEqual(git(origin, "rev-parse", branch), git(repo, "rev-parse", "HEAD~1"))
-
-    def test_backlog_does_not_push_foreign_commit_replacing_own(self):
-        # Соседняя сессия сразу после своего коммита C заменила его через
-        # commit --amend на D с тем же родителем: проверка по родителю
-        # вершины main отправляла D. Уходит ровно свой C (ревью Codex 14.10, №4)
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, git, branch = self._pushed_repo(d)
-            real = news_backlog._git
-            own: list[str] = []
-
-            def racing(path, *args, **kw):
-                proc = real(path, *args, **kw)
-                if args[:1] == ("update-ref",):
-                    own.append(git(repo, "rev-parse", branch))
-                    (repo / "a.txt").write_text("соседняя\n")
-                    git(repo, "commit", "-q", "--amend", "-am", "соседняя сессия переписала коммит")
-                return proc
-
-            with patch.object(news_backlog, "_git", racing):
-                filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", Path(d) / "locks")
-            replaced = git(repo, "rev-parse", branch)
-            self.assertEqual(git(repo, "rev-parse", f"{replaced}~1"), git(repo, "rev-parse", f"{own[0]}~1"))
-            self.assertEqual((filed.status, filed.note), ("added", ""))
-            self.assertEqual(git(origin, "rev-parse", branch), own[0])
-            self.assertEqual(git(origin, "show", f"{branch}:a.txt"), "1")
-            self.assertEqual(git(origin, "log", "-1", "--format=%s", branch), "Бэклог: Claude Code <2.1.292> (из новостей)")
-
-    def test_backlog_commit_does_not_drop_commit_made_meanwhile(self):
-        # Соседняя сессия закоммитила, пока собирался свой коммит: main не
-        # сдвигается на него, её коммит остаётся в main, строка в файле
-        # (ревью Codex 14.10, №4)
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, git, branch = self._pushed_repo(d)
-            server = git(origin, "rev-parse", branch)
-            real = news_backlog._git
-
-            def racing(path, *args, **kw):
-                proc = real(path, *args, **kw)
-                if args[:1] == ("commit-tree",):
-                    (repo / "a.txt").write_text("соседняя\n")
-                    git(repo, "commit", "-qam", "чужой коммит соседней сессии")
-                return proc
-
-            with patch.object(news_backlog, "_git", racing):
-                filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", Path(d) / "locks")
-            self.assertEqual((filed.status, filed.note), ("added", _("git commit не прошёл, файл записан")))
-            self.assertEqual(git(repo, "log", "-1", "--format=%s", branch), "чужой коммит соседней сессии")
-            self.assertIn(self.ITEM.title, (repo / "BACKLOG.md").read_text(encoding="utf-8"))
-            self.assertEqual(git(origin, "rev-parse", branch), server)
-
-    def test_backlog_failed_update_ref_leaves_nothing_staged(self):
-        # main сдвинулась, update-ref отказал: строка бота не остаётся
-        # проиндексированной в настоящем индексе, иначе следующие автокоммиты
-        # бэклога не шли бы; чужое в индексе и файл целы (ревью Codex 14.10)
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, git, branch = self._pushed_repo(d)
-            (repo / "a.txt").write_text("чужое в индексе\n")
-            git(repo, "add", "a.txt")
-            real = news_backlog._git
-
-            def refusing(path, *args, **kw):
-                if args[:1] == ("update-ref",):
-                    return subprocess.CompletedProcess(args, 1, "", "cannot lock ref")
-                return real(path, *args, **kw)
-
-            with patch.object(news_backlog, "_git", refusing):
-                filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", Path(d) / "locks")
-            self.assertEqual((filed.status, filed.note), ("added", _("git commit не прошёл, файл записан")))
-            self.assertEqual(git(repo, "diff", "--cached", "--name-only"), "a.txt")
-            self.assertIn(self.ITEM.title, (repo / "BACKLOG.md").read_text(encoding="utf-8"))
-
-    def test_backlog_add_timeout_after_staging_leaves_nothing_staged(self):
-        # git add успел проиндексировать файл и упал по таймауту: строка бота
-        # не остаётся в индексе, чужое в индексе цело
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, git, branch = self._pushed_repo(d)
-            (repo / "a.txt").write_text("чужое в индексе\n")
-            git(repo, "add", "a.txt")
-            real = news_backlog._git
-
-            def slow_add(path, *args, **kw):
-                proc = real(path, *args, **kw)
-                if args[:1] == ("add",):
-                    raise subprocess.TimeoutExpired("git add", 60)
-                return proc
-
-            with patch.object(news_backlog, "_git", slow_add):
-                filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", Path(d) / "locks")
-            self.assertEqual((filed.status, filed.note), ("added", "git commit: TimeoutExpired"))
-            self.assertEqual(git(repo, "diff", "--cached", "--name-only"), "a.txt")
-            self.assertIn(self.ITEM.title, (repo / "BACKLOG.md").read_text(encoding="utf-8"))
-
-    def test_backlog_commit_leaves_index_clean_and_keeps_owner_staging(self):
-        # Коммит собирается во временном индексе: после удачного BACKLOG.md в
-        # настоящем индексе совпадает с вершиной, а проиндексированное
-        # владельцем в окне коммита не снимается (ревью Codex 14.10)
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, git, branch = self._pushed_repo(d)
-            filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", Path(d) / "locks")
-            self.assertEqual(filed.status, "added")
-            self.assertEqual(git(repo, "status", "--porcelain", "--", "BACKLOG.md"), "")
-            real_commit = news_backlog._commit
-
-            def owner_stages(path, parent, msg):
-                (path / "own.md").write_text("правка владельца\n")
-                blob = subprocess.run(["git", "-C", str(path), "hash-object", "-w", "own.md"],
-                                      check=True, capture_output=True, text=True).stdout.strip()
-                git(path, "update-index", "--cacheinfo", f"100644,{blob},BACKLOG.md")
-                return real_commit(path, parent, msg)
-
-            real_git = news_backlog._git
-
-            def refusing(path, *args, **kw):
-                if args[:1] == ("update-ref",):
-                    return subprocess.CompletedProcess(args, 1, "", "cannot lock ref")
-                return real_git(path, *args, **kw)
-
-            # Владелец проиндексировал свою правку, пока бот коммитил, а
-            # update-ref отказал: его индексация остаётся.
-            item = replace(self.ITEM, title="Другой пункт", text="другой текст")
-            with patch.object(news_backlog, "_commit", owner_stages), patch.object(news_backlog, "_git", refusing):
-                filed = news_backlog.write_and_commit(repo, "Проект", item, "2026-10-09", Path(d) / "locks")
-            self.assertEqual(filed.note, _("git commit не прошёл, файл записан"))
-            staged = git(repo, "ls-files", "-s", "--", "BACKLOG.md").split()[1]
-            self.assertEqual(staged, git(repo, "hash-object", "own.md"))
-
-    def test_backlog_pushes_own_commit_to_main_after_branch_switch(self):
-        # Соседняя сессия переключила рабочую копию на свою ветку сразу после
-        # коммита: уходит свой коммит в main, её ветка на сервере не меняется
-        # (ревью Codex 14.10, №4)
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, git, branch = self._pushed_repo(d)
-            git(repo, "checkout", "-qb", "feature")
-            git(repo, "push", "-q", "-u", "origin", "feature")
-            (repo / "a.txt").write_text("ветка\n")
-            git(repo, "commit", "-qam", "черновик ветки")
-            git(repo, "checkout", "-q", branch)
-            feature = git(origin, "rev-parse", "feature")
-            real = news_backlog._git
-
-            def racing(path, *args, **kw):
-                proc = real(path, *args, **kw)
-                if args[:1] == ("update-ref",):
-                    git(repo, "checkout", "-q", "feature")
-                return proc
-
-            with patch.object(news_backlog, "_git", racing):
-                filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", Path(d) / "locks")
-            self.assertEqual((filed.status, filed.note), ("added", ""))
-            self.assertEqual(git(origin, "rev-parse", "feature"), feature)
-            self.assertEqual(git(origin, "rev-parse", branch), git(repo, "rev-parse", branch))
-            self.assertEqual(git(origin, "log", "-1", "--format=%s", branch), "Бэклог: Claude Code <2.1.292> (из новостей)")
-
-    def test_backlog_not_committed_off_main(self):
-        # Рабочая копия на чужой ветке под PR: строка в файле, но ни коммита
-        # в эту ветку, ни отправки (ревью 14.10)
-        with tempfile.TemporaryDirectory() as d:
-            repo, origin, git, _git = self._pushed_repo(d)
-            git(repo, "checkout", "-qb", "agent/fix")
-            git(repo, "push", "-q", "-u", "origin", "agent/fix")
-            server = git(origin, "rev-parse", "agent/fix")
-            filed = news_backlog.write_and_commit(repo, "Проект", self.ITEM, "2026-10-08", Path(d) / "locks")
-            self.assertEqual((filed.status, filed.note), ("added", _("не закоммичено: репозиторий не на {branch}").format(branch="main")))
-            self.assertIn(self.ITEM.title, (repo / "BACKLOG.md").read_text(encoding="utf-8"))
-            self.assertEqual(git(repo, "rev-parse", "HEAD"), server)
-            self.assertEqual(git(origin, "rev-parse", "agent/fix"), server)
 
     def test_task_outcome_does_not_override_rating(self):
         with tempfile.TemporaryDirectory() as d:
@@ -748,7 +430,7 @@ class MainTests(unittest.TestCase):
         first = sender.call_args_list[0]
         self.assertIn('<a href="https://e.x/1">Один</a>', first.args[2])
         self.assertTrue(first.kwargs["html"])
-        self.assertEqual(first.args[3][0][0]["text"], _("📌 В список"))
+        self.assertEqual(first.args[3], [[{"text": _("🔍 Подробнее"), "data": first.args[3][0][0]["data"]}]])
         self.assertEqual(set(self._state().seen), {"s:1", "s:2", "s:3"})  # отсеянное тоже виденное
         self.assertEqual(find_item_by_message(self._base(), 102)[1].title, "Два")
         self.assertIn("T3", (self._base() / "last.md").read_text())

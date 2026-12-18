@@ -8,6 +8,7 @@ import logging
 import signal
 import time
 import uuid
+from datetime import datetime
 from datetime import time as dtime
 from typing import Any
 
@@ -15,13 +16,13 @@ from aiohttp import web
 from telegram import BotCommand, InlineKeyboardMarkup
 from telegram.ext import Application, ContextTypes
 
-from . import bigfile, buttons, login_expiry, otklik, replies, restart, tg_api
+from . import bigfile, buttons, login_expiry, otklik, replies, restart, tg_api, wait_topic
 from . import procs as procs_mod
 from .approval import ApprovalRegistry, warn_if_no_shared_secret
 from .claude_runner import SessionStore
 from .config import Config, background_chat_keys, local_zone
 from .i18n import _
-from .voice import log_local_stt_status, make_client
+from .voice import log_local_stt_status, log_local_tts_status, make_client
 
 # Тот же журнал, что у bot.py: имена в журнале не меняются.
 log = logging.getLogger("claude_tg_bot.bot")
@@ -73,6 +74,9 @@ async def _on_post_init(app: Application) -> None:
         # одна на всех (слова Ивана 27.11.2026).
         await _b._otklik_restart_loud(app.bot, recovered)
     app.bot_data["otklik_sync"] = asyncio.get_running_loop().create_task(_otklik_after_restart())
+    # Тема «Ждёт меня»: карточки, ждавшие при прошлом процессе, умерли с ним.
+    # До моста одобрений: новые записи этого процесса ещё не появились.
+    wait_topic.start_recovery(app.bot, cfg)
     registry: ApprovalRegistry = app.bot_data["registry"]
     session_targets: dict[str, tuple[int, int | None]] = app.bot_data["session_targets"]
     # Wake-фабрика для POST /event {"wake": true}: approval.py не может
@@ -81,8 +85,6 @@ async def _on_post_init(app: Application) -> None:
     # получило бы ok=true и осталось только уведомлением.
     app.bot_data["event_wake"] = _b._make_event_wake(app)
 
-    app.bot_data["task_new"] = lambda *a, **kw: _b._task_from_http(
-        ContextTypes.DEFAULT_TYPE(application=app), *a, **kw)
     app.bot_data["restart_begin"] = lambda chat_key, reason, commit: _restart_begin(
         app, chat_key, reason, commit)
 
@@ -106,49 +108,36 @@ async def _on_post_init(app: Application) -> None:
     app.bot_data["openai"] = openai_client
     log.info("voice features: %s", "enabled" if openai_client else "DISABLED (no OPENAI_API_KEY)")
     log_local_stt_status(cfg)
+    log_local_tts_status(cfg)
 
     # Меню команд при вводе «/» в клиенте. Заодно перетирает стейл-меню,
     # оставшееся на токене от прошлых ботов.
     try:
         await app.bot.set_my_commands([
+            BotCommand("needed", _("где я нужен: что ждёт меня, важное сверху")),
             BotCommand("status", _("что сейчас происходит")),
             BotCommand("login", _("восстановить вход Claude или Codex")),
             BotCommand("cancel", _("прервать текущий claude-процесс")),
             BotCommand("reset", _("сбросить сессию (force = прибить и сбросить)")),
             BotCommand("keys", _("кнопки под полем ввода (off = убрать)")),
-            BotCommand("plan", _("сначала план с кнопками, выполнение после ✅")),
-            BotCommand("task", _("завести тему задачи: /task что сделать")),
             BotCommand("compose", _("копить сообщения, /go отправит одним промптом")),
             BotCommand("go", _("отправить compose-буфер")),
             BotCommand("at", _("отложенный промпт: 45m|14:30 <текст>")),
-            BotCommand("resume", _("подцепить одну из последних сессий")),
-            BotCommand("export", _("сессия темы → Markdown-файл")),
-            BotCommand("handback", _("команда для продолжения в терминале")),
             BotCommand("usage", _("расход текущего 5-часового окна")),
             BotCommand("effort", _("глубина рассуждений в этой ветке")),
             BotCommand("model", _("модель claude для этой ветки")),
             BotCommand("scope", _("пометка темы (проект/контекст)")),
             BotCommand("help", _("справка по командам")),
-        ])
+        ] + [BotCommand(c.name, c.help[:256]) for c in app.bot_data.get("script_commands", {}).values()])
     except Exception:
         log.exception("set_my_commands failed (continuing)")
 
     # TTL cleanup для state/attachments/. Запускаем как фоновую таску, чтобы
     # она была отменяема и не зависала между рестартами через apscheduler.
     app.bot_data["cleanup_task"] = asyncio.create_task(_b._attachment_cleanup_loop(cfg))
-    # Задачи из новостей: застрявшие посреди рана возвращаются до приёма
-    # обновлений (позже это сломало бы уже новый ран, ревью Codex 13.10);
-    # уборка тем утром до подборки и раз при старте с проверкой прав.
-    try:
-        await _b._tasks_recover(ContextTypes.DEFAULT_TYPE(application=app))
-    except (OSError, ValueError) as e:
-        log.error("news tasks recovery failed: %s", e)
     # Срок опоздания без предела у всех: у APScheduler он 1 с, и запуск,
     # проспавший срок (сон ПК, занятый цикл), выбрасывался молча.
     late_ok = {"misfire_grace_time": None}
-    app.job_queue.run_daily(_b._tasks_housekeeping, name="news-tasks",
-                            time=dtime(8, 45, tzinfo=local_zone()), job_kwargs=late_ok)
-    app.job_queue.run_once(_b._tasks_startup, when=30, name="news-tasks-start", job_kwargs=late_ok)
     # Конец сохранённого входа claude.ai: напоминание владельцу заранее.
     app.job_queue.run_daily(login_expiry.check_login_expiry, name="login-expiry",
                             time=dtime(9, 30, tzinfo=local_zone()), job_kwargs=late_ok)
@@ -204,11 +193,6 @@ async def _on_post_init(app: Application) -> None:
         await _b._events_resume(app)
     except Exception:
         log.exception("event resume failed")
-    # Принятые и не начатые ответы дел уходят, оборванные называются (проект В1, 2.8).
-    try:
-        await _b._deals_resume(app)
-    except Exception:
-        log.exception("deal resume failed")
 
 
 def _parse_chat_key(chat_key: str) -> tuple[int, int | None]:
@@ -336,10 +320,12 @@ def _restart_keyboard(rid: str) -> InlineKeyboardMarkup:
 
 
 async def _restart_notify(app: Application, req: dict, text: str, ask: bool = False,
-                          alarm: bool = False) -> None:
+                          alarm: bool = False) -> str:
     """Сообщение о ходе заявки в её тему. alarm (сбой, затянувшееся ожидание):
     в личку, если заявку увели из лички в тему перезапуска (`alarm_chat_key`);
-    тема не приняла сообщение: тоже в личку."""
+    тема не приняла сообщение: тоже в личку. Отдаёт ключ чата, куда ушло или
+    могло уйти, пусто: никуда. Вопрос с кнопками, ушедший в личку, помечает
+    заявку (`asked_in_alarm`): исход такой заявки говорится там же."""
     alarm_key = req.get("alarm_chat_key") or ""
     keys = [alarm_key] if alarm and alarm_key else [req.get("chat_key") or "", alarm_key]
     keys = [k for k in keys if k]
@@ -350,11 +336,16 @@ async def _restart_notify(app: Application, req: dict, text: str, ask: bool = Fa
                 chat_id=chat_id, message_thread_id=thread_id, text=text,
                 reply_markup=_restart_keyboard(req["id"]) if ask else None,
             )
-            return
         except Exception as e:
             log.exception("restart notice failed chat=%s (ignored)", key)
-            if replies.is_unconfirmed(e):
-                return  # могло дойти: второй копии в личке не нужно
+            if not replies.is_unconfirmed(e):
+                continue
+            # могло дойти: второй копии в личке не нужно
+        if ask and key == alarm_key:
+            req["asked_in_alarm"] = True
+            log.info("restart request %s: question went to alarm chat", req.get("id"))
+        return key
+    return ""
 
 
 def _restart_reschedule_at(app: Application) -> None:
@@ -383,8 +374,8 @@ async def _restart_abort(app: Application, req: dict, text: str, alarm: bool = T
     _restart_reschedule_at(app)
     log.warning("restart request %s aborted: %s", req.get("id"), text.splitlines()[0])
     await _restart_notify(app, req, text, alarm=alarm)
-    # Очередь «Делай», которую насос пропустил на время ожидания, двигается.
-    _b._task_pump(ContextTypes.DEFAULT_TYPE(application=app))
+    if alarm and req.get("alarm_chat_key"):
+        restart.mark_failed(cfg.state_dir, req["alarm_chat_key"])
 
 
 async def _restart_exit(app: Application, req: dict) -> None:
@@ -456,7 +447,8 @@ async def _restart_begin_locked(app: Application, chat_key: str, reason: str,
 
     drain = restart.Drain(
         req=req, active=lambda: _restart_active(app), notify=notify,
-        validate=restart.validate_code, code_problem=restart.code_problem,
+        validate=lambda: restart.validate_code(keep=cfg.state_dir / restart.VALIDATE_FAIL_NAME),
+        code_problem=restart.code_problem,
         restart=do_restart, abort=abort,
     )
     app.bot_data["restart_drain"] = drain
@@ -521,14 +513,33 @@ async def _restart_announce(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if req.get("phase") != restart.PHASE_RESTARTING:
         await _restart_notify(app, req, _("⚠️ Бот остановился раньше, чем дошло до перезапуска по заявке. "
                                         "Если правка ещё нужна, подай заявку снова."), alarm=True)
+        if req.get("alarm_chat_key"):
+            restart.mark_failed(cfg.state_dir, req["alarm_chat_key"])
         return
     head, _unused = await asyncio.to_thread(restart.git_state)
     version = head[:7] or _("неизвестна")
     note = "" if not req.get("commit") or head == req["commit"] else \
         _(" (в заявке был {commit})").format(commit=req['commit'][:7])
-    await _restart_notify(app, req, _("✅ Бот перезапущен по заявке: {reason}. "
-                                    "Версия {version}{note}.").format(
-        reason=req.get('reason') or _("без причины"), version=version, note=note))
+    done = _("✅ Бот перезапущен по заявке: {reason}. Версия {version}{note}.").format(
+        reason=req.get('reason') or _("без причины"), version=version, note=note)
+    went = await _restart_notify(app, req, done)
+    # О сбое перезапуска бот сказал в личке, а «перезапущен» ушло в служебную
+    # тему: закрыть сбой там же, где он показан (слово Ивана 02.12.2026).
+    failed = restart.take_failed(cfg.state_dir)
+    key = str(failed.get("alarm_chat_key") or "")
+    if key and key != went:
+        try:
+            when = datetime.fromtimestamp(int(failed["at"]), local_zone()).strftime(" %d.%m %H:%M")
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            when = ""
+        await _restart_notify(app, {"id": req["id"], "alarm_chat_key": key}, _(
+            "✅ Перезапуск прошёл, бот на версии {version}. Сбой перезапуска{when} этим закрыт, "
+            "делать ничего не нужно.").format(version=version, when=when), alarm=True)
+    elif req.get("asked_in_alarm") and req.get("alarm_chat_key") and req["alarm_chat_key"] != went:
+        # Вопрос об ожидании был в личке (кнопки «Перезапустить сейчас», «Ждать»):
+        # исход там же, иначе вопрос висит последней строкой («Да, писать» Ивана 02.12.2026).
+        await _restart_notify(app, {"id": req["id"], "alarm_chat_key": req["alarm_chat_key"]}, done, alarm=True)
+        log.info("restart request %s: outcome said in alarm chat after question", req["id"])
 
 
 async def _compose_lost_notice(app: Application) -> None:
@@ -589,13 +600,6 @@ async def _on_post_shutdown(app: Application) -> None:
         for task in list(wake_tasks):
             task.cancel()
         await asyncio.gather(*list(wake_tasks), return_exceptions=True)
-    # Ожидания выхода процессов, не вышедших после SIGKILL: удержание проекта
-    # в памяти бота рестарт не переживает (ревью Codex 14.10).
-    exit_waits: set[asyncio.Task] = app.bot_data.get("task_exit_waits") or set()
-    for task in list(exit_waits):
-        task.cancel()
-    if exit_waits:
-        await asyncio.gather(*list(exit_waits), return_exceptions=True)
     procs: dict[str, asyncio.subprocess.Process] = app.bot_data.get("procs") or {}
     # Гасим и раны, где claude уже вышел, а внук держит вывод (procs.running);
     # весть о перезапуске, как и раньше, только темам с живым claude.
@@ -669,7 +673,7 @@ async def _on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if isinstance(update, _b.Update) and update.effective_message is not None:
         try:
             await update.effective_message.reply_text(
-                _("⚠️ внутренняя ошибка при обработке — смотри логи бота, повтори запрос")
+                _("⚠️ внутренняя ошибка при обработке, смотри журнал бота и повтори запрос")
             )
         except Exception:
             log.debug("error notice failed (ignored)", exc_info=True)

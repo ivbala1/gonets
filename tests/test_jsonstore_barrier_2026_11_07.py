@@ -20,8 +20,7 @@ SKIP_FILES = {"src/claude_tg_bot/jsonstore.py"}
 
 
 def _sources() -> list[Path]:
-    files = [*(ROOT / "src" / "claude_tg_bot").rglob("*.py"), *(ROOT / "tools").rglob("*.py"),
-             ROOT / "bot-down-notify.py"]
+    files = [*(ROOT / "src" / "claude_tg_bot").rglob("*.py"), *(ROOT / "tools").rglob("*.py")]
     return [p for p in files if str(p.relative_to(ROOT)) not in SKIP_FILES]
 
 

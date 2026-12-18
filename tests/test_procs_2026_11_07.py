@@ -368,39 +368,6 @@ class RunBoundedSyncTests(unittest.TestCase):
         res = procs.run_bounded_sync(["cat"], timeout=5, env=None)
         self.assertEqual((res.returncode, res.stdout), (0, b""))
 
-    def test_push_ssh_batch_unless_own(self) -> None:
-        from pathlib import Path
-        from types import SimpleNamespace
-        from unittest.mock import patch
-        from claude_tg_bot.skills.news_digest import backlog
-
-        def env_for(environ: dict, ssh_config: str = "") -> dict:
-            with patch.dict(os.environ, environ), \
-                    patch.object(backlog, "_git", lambda *a, **kw: SimpleNamespace(stdout=ssh_config)):
-                for name in ("GIT_SSH_COMMAND", "GIT_SSH"):
-                    if name not in environ:
-                        os.environ.pop(name, None)
-                return backlog._push_env(Path("/r"))
-        self.assertEqual(env_for({})["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
-        self.assertEqual(env_for({"GIT_SSH_COMMAND": "my-ssh"})["GIT_SSH_COMMAND"], "my-ssh")
-        self.assertNotIn("GIT_SSH_COMMAND", env_for({"GIT_SSH": "/bin/plink"}))
-        self.assertNotIn("GIT_SSH_COMMAND", env_for({}, ssh_config="ssh -i k\n"))
-
-    def test_backlog_git_never_prompts(self) -> None:
-        from pathlib import Path
-        from unittest.mock import patch
-        from claude_tg_bot.skills.news_digest import backlog
-        with patch.object(backlog.procs, "run_bounded_sync") as run, \
-                patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:secret"}):
-            backlog._git(Path("/r"), "status")
-            backlog._git(Path("/r"), "write-tree", env={"GIT_INDEX_FILE": "/i"})
-        first, second = (c.kwargs["env"] for c in run.call_args_list)
-        self.assertEqual(first["GIT_TERMINAL_PROMPT"], "0")
-        self.assertNotIn("TELEGRAM_BOT_TOKEN", first)
-        self.assertEqual(second, {"GIT_INDEX_FILE": "/i", "GIT_TERMINAL_PROMPT": "0"})
-        self.assertEqual({c.kwargs["term_grace"] for c in run.call_args_list}, {backlog.GIT_TERM_GRACE})
-
-
 class RunClaudeJsonTests(unittest.TestCase):
     """Одна общая _oneshot.run_claude_json вместо копий в сводках (п. 6, шаг 5)."""
 
@@ -430,7 +397,7 @@ class RunClaudeJsonTests(unittest.TestCase):
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--effort", "xhigh"])
         # Перенос в _oneshot: корень репозитория тот же, настройки хука на месте.
         with patch.dict("os.environ", {"CLAUDE_HOOK_SETTINGS": ""}):
-            self.assertEqual(paths.hook_settings(), ROOT / "claude-hook-settings.json")
+            self.assertEqual(paths.hook_settings(), ROOT / "config" / "claude-hook-settings.json")
         self.assertEqual(paths.BOT_ROOT, ROOT)
 
     def test_model(self) -> None:
@@ -512,6 +479,7 @@ class ReapAndBornTests(unittest.IsolatedAsyncioTestCase):
 # procs.run_bounded(_sync).
 SPAWN_ALLOWED = {
     "src/claude_tg_bot/local_stt_worker.py::_decode": "воркер под python -I без пакета бота",
+    "src/claude_tg_bot/local_tts_worker.py::synthesize": "воркер под python -I без пакета бота",
     "src/claude_tg_bot/restart.py::git_state": "git rev-parse/status без потомков, timeout",
     "src/claude_tg_bot/restart.py::changed_since": "git diff без потомков, timeout",
     "src/claude_tg_bot/handoff.py::crop_image": "ffmpeg без потомков, timeout",
@@ -520,7 +488,7 @@ SPAWN_ALLOWED = {
     "src/claude_tg_bot/skills/transcribe/__main__.py::probe_duration": "ffprobe без потомков, timeout",
     "src/claude_tg_bot/skills/transcribe/__main__.py::split_audio": "ffmpeg без потомков, timeout",
     "tools/export_public.py::*": "отдельный инструмент без пакета бота",
-    "bot-down-notify.py::*": "сторож без пакета бота",
+    "tools/bot-down-notify.py::*": "сторож без пакета бота",
 }
 # Копия всего os.environ (дальше она уходит потомку с секретами бота), файл::функция.
 # Окружение потомка собирать config.agent_env().
@@ -536,7 +504,8 @@ ENV_COPY_ALLOWED = {
 # очистил родитель или которому пакет бота недоступен.
 ENV_INHERIT_ALLOWED = {
     "src/claude_tg_bot/local_stt_worker.py::_decode": "воркер под python -I без пакета бота, env ему собрал бот (agent_env)",
-    "bot-down-notify.py::*": "сторож без пакета бота, .env не грузит",
+    "src/claude_tg_bot/local_tts_worker.py::synthesize": "воркер под python -I без пакета бота, env ему собрал бот (agent_env)",
+    "tools/bot-down-notify.py::*": "сторож без пакета бота, .env не грузит",
 }
 # Запуски через procs: env у них обязательный, но None пропускал наследование.
 PROCS_SPAWN = {"run_bounded", "run_bounded_sync", "spawn"}
@@ -555,7 +524,6 @@ SPAWN_ANY_ATTR = {"subprocess_exec", "subprocess_shell"}
 def _sources():
     yield from sorted((ROOT / "src/claude_tg_bot").rglob("*.py"))
     yield from sorted((ROOT / "tools").glob("*.py"))
-    yield ROOT / "bot-down-notify.py"
 
 
 def _full_name(node, aliases: dict[str, str]) -> str | None:

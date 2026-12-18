@@ -86,17 +86,18 @@ class CodeProblemTests(unittest.TestCase):
         self.assertEqual(restart.code_problem(self.head, self.repo), "")
 
     def test_uncommitted_root_file_cancels(self) -> None:
-        # Бот читает файлы корня: их правка без коммита меняет работу так же,
-        # как с коммитом (ревью Opus 04.11.2026). Документы не в счёт.
-        self._commit("telegram-persona.md", "BACKLOG.md", "docs/x.md")
+        # Бот читает файлы вне кода (персона, настройки хука): их правка без
+        # коммита меняет работу так же, как с коммитом (ревью Opus 04.11.2026).
+        # Документы не в счёт.
+        self._commit("rules/telegram-persona.md", "BACKLOG.md", "docs/x.md")
         head = _git(self.repo, "rev-parse", "HEAD")
         for p in ("BACKLOG.md", "docs/x.md"):
             (self.repo / p).write_text("правка\n")
         self.assertEqual(restart.code_problem(head, self.repo), "")
-        (self.repo / "telegram-persona.md").write_text("правка\n")
+        (self.repo / "rules" / "telegram-persona.md").write_text("правка\n")
         problem = restart.code_problem(head, self.repo)
         self.assertRegex(problem, msg_re("в коде есть незакоммиченные правки: {shown}"))
-        self.assertIn("telegram-persona.md", problem)
+        self.assertIn("rules/telegram-persona.md", problem)
         self.assertNotIn("BACKLOG.md", problem)
 
     def test_non_utf8_untracked_name_outside_code(self) -> None:
@@ -133,27 +134,28 @@ class CodeProblemTests(unittest.TestCase):
         self.assertEqual(restart.code_problem(self.head, self.repo), "")
 
     def test_root_files_cancel_request(self) -> None:
-        # Бот читает файлы корня: их коммит меняет работу, как код.
-        self._commit("docs/x.md", "telegram-persona.md")
+        # Бот читает файлы вне кода (персона, настройки): их коммит меняет работу, как код.
+        self._commit("docs/x.md", "rules/telegram-persona.md")
         problem = restart.code_problem(self.head, self.repo)
-        self.assertIn("telegram-persona.md", problem)
+        self.assertIn("rules/telegram-persona.md", problem)
         self.assertNotIn("docs/x.md", problem)
 
     def test_rename_out_of_docs_cancels(self) -> None:
         self._commit("docs/hook.json")
         base = _git(self.repo, "rev-parse", "HEAD")
-        _git(self.repo, "mv", "docs/hook.json", "claude-hook-settings.json")
+        (self.repo / "config").mkdir()
+        _git(self.repo, "mv", "docs/hook.json", "config/claude-hook-settings.json")
         _git(self.repo, "commit", "-qm", "mv")
-        self.assertIn("claude-hook-settings.json", restart.code_problem(base, self.repo))
+        self.assertIn("config/claude-hook-settings.json", restart.code_problem(base, self.repo))
 
     def test_rename_into_docs_cancels(self) -> None:
         # Без --no-renames git показал бы только docs/persona.md.
-        self._commit("telegram-persona.md")
+        self._commit("rules/telegram-persona.md")
         base = _git(self.repo, "rev-parse", "HEAD")
         (self.repo / "docs").mkdir()
-        _git(self.repo, "mv", "telegram-persona.md", "docs/persona.md")
+        _git(self.repo, "mv", "rules/telegram-persona.md", "docs/persona.md")
         _git(self.repo, "commit", "-qm", "mv")
-        self.assertIn("telegram-persona.md", restart.code_problem(base, self.repo))
+        self.assertIn("rules/telegram-persona.md", restart.code_problem(base, self.repo))
 
     def test_unknown_request_commit_cancels(self) -> None:
         self._commit("BACKLOG.md")
@@ -167,6 +169,17 @@ class ValidateTests(unittest.IsolatedAsyncioTestCase):
     async def test_failing_step_is_reported(self) -> None:
         problem = await restart.validate_code(Path("/"), python=shutil.which("false"), timeout=10)
         self.assertTrue(problem.startswith(_("{name}: код {rc}\n{tail}").format(name=_("импорт модулей"), rc=1, tail="")), problem)
+
+    async def test_failed_step_output_is_kept_whole(self) -> None:
+        # 02.12.2026: тест упал один раз, а шести строк хвоста для причины мало.
+        with tempfile.TemporaryDirectory() as d:
+            loud = Path(d) / "loud"
+            loud.write_text("#!/bin/sh\nseq 1 40\nexit 3\n")
+            loud.chmod(0o755)
+            keep = Path(d) / "fail.log"
+            problem = await restart.validate_code(Path(d), python=str(loud), timeout=10, keep=keep)
+            self.assertNotIn("\n30\n", problem)
+            self.assertEqual(keep.read_text().split(), [str(i) for i in range(1, 41)])
 
     async def test_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -537,6 +550,41 @@ class SelfRestartRefusalTests(unittest.TestCase):
                 self.assertIsNone(approval._self_restart_refusal("Bash", {"command": cmd}))
         self.assertIsNone(approval._self_restart_refusal(
             "Write", {"command": "systemctl --user restart claude-tg-bot"}))
+
+    def test_kill_word_in_search_or_commit_message_passes(self) -> None:
+        # Ревью 09.12.2026, С2: слово kill в шаблоне поиска или сообщении
+        # коммита рядом с путём бота не команда остановки.
+        for cmd in (
+            'grep -n "kill" src/claude_tg_bot/procs.py',
+            "grep -rn pkill src/claude_tg_bot",
+            'rg -n "kill_group" src/claude_tg_bot tests',
+            'git commit -m "procs: kill group и в claude_tg_bot"',
+            "cd ~/src/claude-tg-bot && git log --oneline --grep=kill",
+            "cd ~/src/claude-tg-bot && grep -n kill src/claude_tg_bot/procs.py",
+            "git commit -F - <<'EOF'\nprocs: kill group в claude_tg_bot\nEOF",
+            "grep -rn 'systemctl --user restart claude-tg-bot' docs",
+            "grep -rn kill src/claude_tg_bot | head -20",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(approval._self_restart_refusal("Bash", {"command": cmd}))
+
+    def test_kill_forms_still_refused(self) -> None:
+        for cmd in (
+            "sudo pkill -f /home/user/src/claude-tg-bot/.venv/bin/claude-tg-bot",
+            "kill -9 $(pgrep -f claude-tg-bot)",
+            "killall claude-tg-bot",
+            "grep -n kill x.py; pkill -f claude_tg_bot",
+            "bash -c 'pkill -f claude-tg-bot'",
+            "cat <<'EOF' | bash\npkill -f claude_tg_bot\nEOF",
+            "python3 -c \"import os; os.system('pkill -f claude-tg-bot')\"",
+            # текст на вход оболочке (ревью Codex 09.12.2026)
+            "echo 'pkill -f claude-tg-bot' | bash",
+            "bash -c \"$(cat <<'EOF'\npkill -f claude-tg-bot\nEOF\n)\"",
+            "grep -n kill x.py && echo 'systemctl --user restart claude-tg-bot' | sh",
+            'git commit -m "$(pkill -f claude_tg_bot)"',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIn("restart_request", approval._self_restart_refusal("Bash", {"command": cmd}))
 
 
 if __name__ == "__main__":

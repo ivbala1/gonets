@@ -134,6 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--attach", action="append", default=[], help="вложение, можно несколько раз")
     p.add_argument("--reply-to-message-id", default="", help="Message-ID письма, на которое ответ")
     p.add_argument("--dry-run", action="store_true", help="показать письмо, не отправлять")
+    p.add_argument("--approval", default="", help="номер разрешения: подставляет бот, сам не пиши")
     return p
 
 
@@ -225,7 +226,12 @@ def _ticket_mac(digest: str, created: float, secret: str) -> str:
     return hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()
 
 
-def write_ticket(state_dir: Path, digest: str, secret: str, approval_id: str = "") -> Path:
+def write_ticket(state_dir: Path, digest: str, secret: str, approval_id: str = "", *,
+                 bound: bool = False) -> Path:
+    """bound: билет выдан до ответа Ивана (вопрос в приложении, approval._app_ask)
+    и годится только запуску с `--approval <номер>`: его в команду вписывает
+    бот, и выполняется она лишь после «да». Та же отправка другой командой
+    (после отказа, в обход вопроса) билета не получит."""
     base = ticket_dir(state_dir)
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     now = time.time()
@@ -239,21 +245,30 @@ def write_ticket(state_dir: Path, digest: str, secret: str, approval_id: str = "
             pass
     rec = {"created": round(now, 3), "approval_id": approval_id,
            "mac": _ticket_mac(digest, round(now, 3), secret)}
+    if bound:
+        rec["bound"] = True
     path = base / f"{digest}.json"
     jsonstore.write_json(path, rec)
     return path
 
 
-def take_ticket(state_dir: Path, digest: str, secret: str) -> str | None:
+def take_ticket(state_dir: Path, digest: str, secret: str, approval: str = "") -> str | None:
     """Погасить билет на это письмо. None значит можно отправлять, иначе причина."""
     path = ticket_dir(state_dir) / f"{digest}.json"
+    no_ticket = _("нет одобрения карточкой на это письмо: запускай без обходов, чтобы бот показал "
+                  "карточку, и не меняй текст и вложения после неё")
     try:
         rec = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(rec, dict):
+            raise ValueError("не словарь")
+        if rec.get("bound") and not (approval and hmac.compare_digest(str(rec.get("approval_id")), approval)):
+            # Билет вопроса в приложении, а запуск не тот, что показан Ивану:
+            # билет не гасим, он ждёт показанного запуска.
+            return no_ticket
         # Гасим до отправки: второй запуск той же команды билета уже не найдёт.
         path.unlink()
     except (OSError, ValueError):
-        return _("нет одобрения карточкой на это письмо: запускай без обходов, чтобы бот показал "
-                 "карточку, и не меняй текст и вложения после неё")
+        return no_ticket
     try:
         created = float(rec.get("created"))
         mac = str(rec.get("mac"))
@@ -319,14 +334,15 @@ def preview(letter: Letter, sender: str) -> str:
     return "\n".join(lines)
 
 
-def send(letter: Letter, user: str, password: str, *, state_dir: Path, secret: str) -> tuple[str, dict[str, Any]]:
+def send(letter: Letter, user: str, password: str, *, state_dir: Path, secret: str,
+         approval: str = "") -> tuple[str, dict[str, Any]]:
     """Отправка через smtp.gmail.com:465 (SSL). Копию в «Отправленных» Gmail
     кладёт сам по отправке через свой SMTP (по отзывам пользователей, в
     документации Google не нашли; проверить на первом письме). Без билета
     карточки на это письмо отказ: билет проверяется здесь, а не только в main,
     потому что с 27.11.2026 хук узнаёт лишь запуск модуля в начале команды, а
     вызов `send` из своего python шёл бы мимо карточки (ревью этапа 3 защит)."""
-    refusal = take_ticket(state_dir, letter.digest(), secret)
+    refusal = take_ticket(state_dir, letter.digest(), secret, approval)
     if refusal:
         raise MailError(refusal)
     msg = build_message(letter, user)
@@ -384,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         user, password = load_credentials(env_file)
         message_id, refused = send(letter, user, password, state_dir=cfg.state_dir,
-                                   secret=cfg.approve_shared_secret)
+                                   secret=cfg.approve_shared_secret, approval=args.approval)
     except MailMaybeSent as e:
         print(f"mailsend: {e}", file=sys.stderr)
         return 3

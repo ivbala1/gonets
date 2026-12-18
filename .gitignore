@@ -12,7 +12,7 @@ dist/
 state/
 *.log
 
-# rendered by install.sh from claude-hook-settings.example.json
-claude-hook-settings.json
-# local project map; template: projects.example.json
-projects.json
+# rendered by install.sh from config/claude-hook-settings.example.json
+/config/claude-hook-settings.json
+# local project map; template: config/projects.example.json
+/config/projects.json

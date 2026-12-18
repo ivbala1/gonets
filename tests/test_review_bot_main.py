@@ -1,5 +1,5 @@
 """Ревью 11.10.2026, основной код бота (bot.py, claude_runner.py, replies.py):
-обработчики кнопок плана и вопроса, /compose и /go, /resume, переименование
+обработчики кнопок вопроса, /compose и /go, переименование
 темы, /at, остановка бота, голосовой ответ и SEND_FILE у рана по чужому тексту.
 Фейки на SimpleNamespace по образцу test_untrusted_session.py, без сети."""
 from __future__ import annotations
@@ -99,7 +99,6 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             "cfg": self.cfg, "sessions": self.store, "procs": {}, "active_sessions": {},
             "session_targets": {}, "chat_locks": {},
             "untrusted_sessions": SessionStore(self.marks_path),
-            "session_scopes": SessionStore(self.state / "session_scopes.json"),
             "scope_fingerprints": SessionStore(self.state / "scope_fingerprints.json"),
             "topic_names": SessionStore(self.state / "topic_names.json"),
             "scopes": SessionStore(self.state / "scopes.json"),
@@ -289,97 +288,14 @@ class VoiceReplyTests(_Base):
         ask.assert_awaited()
 
 
-# ---- B24: план от GPT без кнопки «Выполнять» ----
+# ---- Проверки под замком темы ----
 
-class PlanFallbackTests(_Base):
-    async def test_no_plan_card_after_codex_fallback(self) -> None:
-        self.cfg.codex_bin = "codex"
-        self.cfg.codex_fallback = True
-        self.result_error = True
-        with patch.object(botmod, "_is_claude_unavailable", lambda r: True), \
-                patch.object(botmod, "_codex_as_claude_result",
-                             AsyncMock(return_value=ClaudeResult(text="план GPT"))), \
-                patch.object(botmod, "_send_plan_card", AsyncMock()) as card:
-            msg = await self.dispatch("/plan x", permission_mode="plan")
-        card.assert_not_awaited()
-        self.assertIn("GPT", msg.reply_text.await_args.args[0])
-
-
-# ---- B36, b1.1: старая карточка плана ----
-
-class PlanCardTests(_Base):
-    async def _card(self) -> str:
-        msg = _msg()
-        await botmod._send_plan_card(self.ctx, _update(msg), str(GROUP))
-        markup = msg.reply_text.await_args.kwargs["reply_markup"]
-        return markup.inline_keyboard[0][0].callback_data  # plan:<token>:ok
-
-    async def _pick(self, data: str) -> SimpleNamespace:
-        q = self.query(data)
-        with patch.object(botmod, "Update", lambda update_id, message: _update(message)), \
-                patch.object(botmod, "_dispatch_to_claude", AsyncMock()) as disp:
-            await botmod.on_plan_pick(self.cb_update(q), self.ctx)
-        q.dispatched = disp.await_count
-        return q
-
-    async def test_card_after_reset_does_not_execute(self) -> None:
-        self.store.set(str(GROUP), "sid-A")
-        data = await self._card()
-        self.store.remove(str(GROUP))
-        botmod._bump_session_epoch(self.ctx, str(GROUP))  # /reset
-        q = await self._pick(data)
-        self.assertEqual(q.dispatched, 0)
-        self.assertRegex(q.edit_message_text.await_args.args[0], msg_re(
-            "⚠️ сессия темы сменилась после этого плана, решение не отправлено: повтори /plan"))
-
-    async def test_card_after_resume_other_session_does_not_execute(self) -> None:
-        self.store.set(str(GROUP), "sid-A")
-        data = await self._card()
-        self.store.set(str(GROUP), "sid-B")  # подменили сессию мимо эпохи
-        q = await self._pick(data)
-        self.assertEqual(q.dispatched, 0)
-
-    async def test_card_under_other_message_does_not_execute(self) -> None:
-        # Токен карточки под чужим сообщением не срабатывает (проект шага 1, 2.4).
-        self.store.set(str(GROUP), "sid-A")
-        msg = _msg()
-        msg.reply_text = AsyncMock(return_value=SimpleNamespace(chat_id=GROUP, message_id=55))
-        await botmod._send_plan_card(self.ctx, _update(msg), str(GROUP))
-        data = msg.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
-        q = self.query(data)  # сообщение 11, карточка ушла в 55
-        with patch.object(botmod, "_dispatch_to_claude", AsyncMock()) as disp:
-            await botmod.on_plan_pick(self.cb_update(q), self.ctx)
-        self.assertEqual(disp.await_count, 0)
-        self.assertEqual(len(self.bot_data["plan_options"]), 1)
-        q = self.query(data, card=_msg("card", message_id=55))
-        with patch.object(botmod, "Update", lambda update_id, message: _update(message)), \
-                patch.object(botmod, "_dispatch_to_claude", AsyncMock()) as disp:
-            await botmod.on_plan_pick(self.cb_update(q), self.ctx)
-        self.assertEqual(disp.await_count, 1)
-
-    async def test_card_from_disallowed_chat_ignored(self) -> None:
-        self.store.set(str(GROUP), "sid-A")
-        data = await self._card()
-        q = self.query(data)
-        upd = self.cb_update(q)
-        upd.effective_chat = SimpleNamespace(id=-555, type="supergroup")
-        with patch.object(botmod, "_dispatch_to_claude", AsyncMock()) as disp:
-            await botmod.on_plan_pick(upd, self.ctx)
-        self.assertEqual(disp.await_count, 0)
-        self.assertEqual(len(self.bot_data["plan_options"]), 1)
-
-    async def test_new_plan_invalidates_old_card(self) -> None:
-        self.store.set(str(GROUP), "sid-A")
-        old = await self._card()
-        new = await self._card()
-        self.assertEqual((await self._pick(old)).dispatched, 0)
-        self.assertEqual((await self._pick(new)).dispatched, 1)
-
+class DispatchLockTests(_Base):
     async def test_epoch_checked_again_under_lock(self) -> None:
         self.store.set(str(GROUP), "sid-A")
         epoch = botmod._session_epoch(self.ctx, str(GROUP))
         botmod._bump_session_epoch(self.ctx, str(GROUP))  # сменилась, пока ждал замка
-        await self.dispatch("План одобрен — выполняй его.", expect_epoch=epoch)
+        await self.dispatch("продолжай", expect_epoch=epoch)
         self.assertEqual(self.runs, [])
 
     async def test_still_wanted_checked_under_lock(self) -> None:
@@ -884,20 +800,17 @@ class VoiceInputTests(_Base):
             await botmod.on_voice(_update(self._voice_msg()), self.ctx)
         self.assertEqual(reserved, [1])
 
-    async def test_long_transcript_echo_split_and_request_sent(self) -> None:
+    async def test_long_transcript_no_echo_request_sent(self) -> None:
+        # Эха «🎙 Услышал» нет с 16.12.2026 (слово Ивана, проба): длинная
+        # расшифровка уходит в запрос целиком и в чат не повторяется.
         msg = self._voice_msg()
-
-        async def reply(text, **_k):
-            if len(text) > 4096:
-                raise RuntimeError("Message is too long")
-
-        msg.reply_text = AsyncMock(side_effect=reply)
         heard = "слово " * 900
         with patch.object(botmod, "transcribe", AsyncMock(return_value=heard)), \
                 patch.object(botmod, "_dispatch_to_claude", AsyncMock()) as disp:
             await botmod.on_voice(_update(msg), self.ctx)
         disp.assert_awaited()
-        self.assertGreater(msg.reply_text.await_count, 1)
+        self.assertIn(heard.strip(), str(disp.await_args))
+        self.assertFalse(any("слово слово" in str(c) for c in msg.reply_text.await_args_list))
 
     async def test_echo_failure_does_not_lose_request(self) -> None:
         msg = self._voice_msg()
@@ -965,158 +878,6 @@ class ForumTopicTests(_Base):
     async def test_event_from_foreign_chat_not_cached(self) -> None:
         await botmod.on_forum_topic(self._event("Альфа", chat_id=-555), self.ctx)
         self.assertIsNone(self.bot_data["topic_names"].get("-555:5"))
-
-
-# ---- B34: /resume не делит сессию между темами ----
-
-class ResumeTests(_Base):
-    async def asyncSetUp(self) -> None:
-        await super().asyncSetUp()
-        self.a, self.b = f"{GROUP}:1", f"{GROUP}:2"
-        self.scopes = {self.a: "alpha", self.b: "gamma"}
-        p = patch.object(botmod, "_memory_scope_hint", lambda ctx, cfg, ck: self.scopes.get(ck, ""))
-        p.start()
-        self.addCleanup(p.stop)
-
-    async def _pick(self, chat_key: str, sid: str) -> SimpleNamespace:
-        self.bot_data["resume_options"] = {"t1": (chat_key, sid)}
-        q = self.query("resume:t1")
-        await botmod.on_resume_pick(self.cb_update(q), self.ctx)
-        return q
-
-    async def test_other_scope_refused(self) -> None:
-        # Сессия темы A (ALPHA) запускалась ботом: скоуп записан при старте.
-        self.store.set(self.a, "sid-alpha")
-        botmod._note_session_scope(self.ctx, "sid-alpha", "alpha")
-        q = await self._pick(self.b, "sid-alpha")
-        self.assertIsNone(self.store.get(self.b))
-        self.assertEqual(self.store.get(self.a), "sid-alpha")
-        self.assertRegex(q.edit_message_text.await_args.args[0], msg_re(
-            "⚠️ сессия {sid} шла со скоупом «{origin}», а у этой "
-            "темы «{hint}». Память закрепляется за сессией, поэтому "
-            "подцепить её сюда нельзя: смени /scope темы или начни новую сессию."))
-
-    async def test_other_scope_refused_by_fingerprint(self) -> None:
-        # Сессия до этого выпуска: скоупа по sid нет, есть отпечаток темы-владельца.
-        self.store.set(self.a, "sid-alpha")
-        self.bot_data["scope_fingerprints"].set(self.a, "alpha")
-        await self._pick(self.b, "sid-alpha")
-        self.assertIsNone(self.store.get(self.b))
-
-    async def test_same_scope_moves_session(self) -> None:
-        self.scopes[self.b] = "alpha"
-        self.store.set(self.a, "sid-alpha")
-        self.bot_data["scope_fingerprints"].set(self.a, "alpha")
-        await self._pick(self.b, "sid-alpha")
-        self.assertEqual(self.store.get(self.b), "sid-alpha")
-        self.assertIsNone(self.store.get(self.a))
-
-    async def test_running_elsewhere_refused(self) -> None:
-        self.scopes[self.b] = "alpha"
-        self.bot_data["active_sessions"][self.a] = "sid-alpha"
-        await self._pick(self.b, "sid-alpha")
-        self.assertIsNone(self.store.get(self.b))
-
-    async def test_session_scope_noted_on_run(self) -> None:
-        self.scopes[str(GROUP)] = "alpha"
-        await self.dispatch("x")
-        sid = self.runs[-1]["sid"]
-        self.assertEqual(botmod._session_scope(self.ctx, sid), "alpha")
-
-
-# ---- Ревью 11.10.2026, раунд 4 ----
-
-class ResumeUnknownScopeTests(ResumeTests):
-    """B34: сессия с неизвестным скоупом (терминал, до выпуска, после /reset)."""
-
-    async def test_unknown_scope_refused_in_customer_topic(self) -> None:
-        q = await self._pick(self.b, "sid-term")
-        self.assertIsNone(self.store.get(self.b))
-        self.assertIsNone(self.bot_data["scope_fingerprints"].get(self.b))
-        self.assertRegex(q.edit_message_text.await_args.args[0], msg_re(
-            "⚠️ с каким скоупом шла сессия {sid}, неизвестно: её начинал не бот "
-            "или она старше записи скоупов. У этой темы скоуп «{hint}», а память "
-            "закрепляется за сессией, поэтому подцепить её сюда нельзя: продолжи её "
-            "в терминале или в теме без скоупа."))
-
-    async def test_unknown_scope_allowed_in_topic_without_scope(self) -> None:
-        self.scopes[self.b] = ""
-        await self._pick(self.b, "sid-term")
-        self.assertEqual(self.store.get(self.b), "sid-term")
-
-    async def test_own_topic_session_resumes(self) -> None:
-        # Обычный случай: сессия, начатая ботом в этой же теме.
-        self.store.set(self.b, "sid-mine")
-        self.bot_data["scope_fingerprints"].set(self.b, "gamma")
-        await self._pick(self.b, "sid-mine")
-        self.assertEqual(self.store.get(self.b), "sid-mine")
-        self.store.remove(self.b)  # /reset, потом /resume своей сессии
-        botmod._note_session_scope(self.ctx, "sid-noted", "gamma")
-        await self._pick(self.b, "sid-noted")
-        self.assertEqual(self.store.get(self.b), "sid-noted")
-
-
-class PlanGenerationTests(PlanCardTests):
-    """B36: старая карточка плана, пока идёт или ждёт новый /plan."""
-
-    async def test_old_card_pressed_while_new_plan_runs(self) -> None:
-        self.store.set(str(GROUP), "sid-A")
-        old = await self._card()
-        picks: list = []
-
-        async def hook(_run):
-            picks.append(await self._pick(old))
-
-        self.run_hook = hook
-        await self.dispatch("/plan B", permission_mode="plan", unattended=True)
-        self.assertEqual(picks[0].dispatched, 0)
-
-    async def test_old_card_waiting_lock_behind_new_plan(self) -> None:
-        self.store.set(str(GROUP), "sid-A")
-        old = await self._card()
-        lock = botmod._chat_lock(self.ctx, str(GROUP))
-        await lock.acquire()
-        plan_b = asyncio.ensure_future(
-            self.dispatch("/plan B", permission_mode="plan", unattended=True))
-        await asyncio.sleep(0)
-        q = self.query(old)
-        with patch.object(botmod, "Update", lambda update_id, message: _update(message)):
-            pick = asyncio.ensure_future(botmod.on_plan_pick(self.cb_update(q), self.ctx))
-            for _ in range(5):
-                await asyncio.sleep(0)
-            lock.release()
-            await asyncio.wait_for(asyncio.gather(plan_b, pick), 5)
-        self.assertEqual([r["prompt"] for r in self.runs], ["/plan B"])
-
-
-    async def test_delayed_card_of_older_plan_not_published(self) -> None:
-        # Ответ плана A задержался, план B за это время прошёл целиком:
-        # карточка A не получает поколение B (ревью 11.10.2026).
-        self.store.set(str(GROUP), "sid-A")
-        cards: list = []
-        real_card = botmod._send_plan_card
-
-        async def card(*a, **kw):
-            cards.append(a[1].message)
-            await real_card(*a, **kw)
-
-        state = {"n": 0}
-
-        async def slow_reply(_cfg, _upd, _text):
-            state["n"] += 1
-            if state["n"] == 1:
-                await self.dispatch("/plan B", permission_mode="plan", unattended=True)
-
-        self.send_reply_text.side_effect = slow_reply
-        with patch.object(botmod, "_send_plan_card", card):
-            msg_a = await self.dispatch("/plan A", permission_mode="plan", unattended=True)
-        pending = self.bot_data["plan_options"]
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(next(iter(pending.values()))["plan"],
-                         botmod._plan_generation(self.ctx, str(GROUP)))
-        published_a = [c for c in cards if c is msg_a and any(
-            "reply_markup" in call.kwargs for call in c.reply_text.await_args_list)]
-        self.assertEqual(published_a, [])
 
 
 class StopBeforeProcessTests(_Base):
@@ -1369,15 +1130,6 @@ class TurnPackTests(_Base):
         self.assertNotIn("не надо", self.runs[0]["prompt"])
         self.assertIn("текст Ивана", self.runs[0]["prompt"])
         self.assertEqual(card.reply_text.await_args.args[0], botmod._ask_pick_refusal(old))
-
-    async def test_plan_mode_pick_and_background_wait_on_their_own(self) -> None:
-        plan_pick = self.pick("да", permission_mode="plan")
-
-        async def plan_go():
-            await self.dispatch("[Ответ]: да", _msg("card"), from_callback=True, permission_mode="plan",
-                                expect_epoch=plan_pick["epoch"], ask_ref=plan_pick)
-        await self.busy(self.dispatch("текст"), plan_go(), self.dispatch("событие", unattended=True))
-        self.assertEqual(len(self.runs), 3)
 
     async def test_cancel_drops_waiting_pack(self) -> None:
         lock = botmod._chat_lock(self.ctx, str(GROUP))

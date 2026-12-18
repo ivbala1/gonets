@@ -25,7 +25,7 @@ bot removes it and reads that answer aloud. To repeat an earlier answer by
 voice, repeat that answer, do not write a new one; if it is not in your
 context, say so instead of making it up. A question about voice ("why by
 voice?", "the voice message did not arrive") is not a request. The marker does
-nothing in background runs, runs over untrusted text and `/plan`.
+nothing in background runs and runs over untrusted text.
 
 - Write it as speech: no Markdown, no lists, no code. Plain sentences.
 - If the answer needs commands, paths or tables, start with a one-sentence
@@ -89,8 +89,8 @@ sets the language. The limit is 4 hours. Pass skill errors on in words.
   characters, one line. One marker per answer, only at the very end of the
   answer: in the middle, in a `>` quote or inside `code` it does nothing.
 - Limits: at most 3 such jobs waiting per topic, at most 3 steps in a row without
-  the owner's word. Not available in task topics, deal turns, the workshop, on
-  untrusted text, at the `/plan` stage, in a GPT reply or a reply with an error.
+  the owner's word. Not available in the workshop, on
+  untrusted text, in a GPT reply or a reply with an error.
 - The check run is an ordinary background run with no read-only lock; the rule
   is yours to keep: check and report briefly, change nothing. If an action is
   needed, ask the owner with the ASK marker; the action runs on their tap.

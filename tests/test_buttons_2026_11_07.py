@@ -9,7 +9,7 @@ import logging
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -186,8 +186,7 @@ SKIP = {"src/claude_tg_bot/buttons.py"}
 
 
 def _sources() -> list[Path]:
-    files = [*(ROOT / "src" / "claude_tg_bot").rglob("*.py"), *(ROOT / "tools").rglob("*.py"),
-             ROOT / "bot-down-notify.py"]
+    files = [*(ROOT / "src" / "claude_tg_bot").rglob("*.py"), *(ROOT / "tools").rglob("*.py")]
     return [p for p in files if str(p.relative_to(ROOT)) not in SKIP]
 
 
@@ -225,33 +224,6 @@ def test_barrier_catches() -> None:
             "m = {'inline_keyboard': []}\nawait_q = q.edit_message_reply_markup(reply_markup=None)\n"
             "m2 = dict(inline_keyboard=[])\n")
     assert len(_hand_buttons(ast.parse(code))) == 5
-
-
-def test_open_tasks_list_is_split(tmp_path) -> None:
-    """Пять открытых задач с длинными заголовками: список кусками в пределе
-    Telegram, а не одним сообщением, которое Telegram отвергнет."""
-    from claude_tg_bot import tasks, tg_tasks
-    from claude_tg_bot import bot as bot_mod
-    opened = [{"id": f"t{i}", "status": "running", "chat_id": -100, "thread_id": 70 + i,
-               "item": {"title": "заголовок " * 30}} for i in range(5)]
-    msg = SimpleNamespace(chat_id=-100, message_id=1, reply_text=AsyncMock())
-    query = SimpleNamespace(message=msg)
-    cfg = SimpleNamespace(state_dir=tmp_path, telegram_text_limit=1000)
-
-    class _Locked:
-        def __enter__(self):
-            return {}
-
-        def __exit__(self, *a):
-            return False
-    with patch.object(tasks, "locked", return_value=_Locked()), \
-            patch.object(tasks, "reserve", return_value=("full", None)), \
-            patch.object(tasks, "taken", return_value=opened), \
-            patch.object(bot_mod, "_answer_quietly", AsyncMock()):
-        run(tg_tasks._task_start_admitted(query, cfg, MagicMock(), "d1", SimpleNamespace(n=1), None))
-    chunks = [c.args[0] for c in msg.reply_text.await_args_list]
-    assert len(chunks) > 1 and all(len(c) <= 1000 for c in chunks)
-    assert sum(c.count("заголовок заголовок") > 0 for c in chunks) == len(chunks)
 
 
 def test_note_on_card_plain_text() -> None:

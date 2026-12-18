@@ -119,7 +119,9 @@ async def send_text_to(cfg: Config, msg, text: str, head: str = "", *, reply_mar
                                       caption=f"{head}\n{caption}" if head else caption,
                                       **({"reply_markup": reply_markup} if reply_markup else {}))
 
-        await _send_once(doc)
+        # В журнал реакций, как текст: 👍 на ответ файлом тоже «ок» (ревизия
+        # повторов 09.12.2026, п. 2). Длинное журнал обрежет сам.
+        _noted(f"{head}\n{text}" if head else text, await _send_once(doc))
         return
     # Первый кусок цитирует настоящее сообщение Ивана (проект Домового 22.10.2026,
     # 1.8): в личке видно, на что ответ. Сообщение удалено: ответ всё равно уходит
@@ -128,7 +130,7 @@ async def send_text_to(cfg: Config, msg, text: str, head: str = "", *, reply_mar
     quote = _quote_of(msg)
     # Заголовок и перевод строки в единицах UTF-16, как считает Telegram (эмодзи по две).
     limit = cfg.telegram_text_limit - (utf16_len(head) + 1 if head else 0)
-    chunks = list(split_for_telegram(text, limit))
+    chunks = list(split_for_telegram(text, limit, fences=True))
     for i, chunk in enumerate(chunks):
         if head:
             chunk = f"{head}\n{chunk}"
@@ -158,8 +160,9 @@ async def send_text_to(cfg: Config, msg, text: str, head: str = "", *, reply_mar
 
 
 def _noted(text: str, sent: Any) -> None:
-    """Ответ модели в журнал для реакций. Только здесь и в notify, а не во всех
-    отправках бота: служебные сообщения несут коды входа (auth.py)."""
+    """Ответ модели в журнал для реакций: текстом, файлом и голосом (здесь) и
+    в notify, а не во всех отправках бота: служебные сообщения несут коды
+    входа (auth.py)."""
     reactions.remember(getattr(sent, "chat_id", None), getattr(sent, "message_id", None), text)
 
 
@@ -178,15 +181,20 @@ async def send_voice_caption(msg, audio: bytes, caption: str, reply_markup=None)
     wait = {"read_timeout": _SEND_FILE_TIMEOUT, "write_timeout": _SEND_FILE_TIMEOUT}
     plain, entities = render_markup(caption)
     if not entities:
-        return await _send_retrying(lambda: msg.reply_voice(
+        sent = await _send_retrying(lambda: msg.reply_voice(
             voice=audio, caption=caption, reply_markup=reply_markup, **wait))
-    try:
-        return await _send_retrying(lambda: msg.reply_voice(
-            voice=audio, caption=plain, caption_entities=entities, reply_markup=reply_markup, **wait))
-    except BadRequest:
-        log.exception("markup entities rejected in caption, sending raw")
-        return await _send_retrying(lambda: msg.reply_voice(
-            voice=audio, caption=caption, reply_markup=reply_markup, **wait))
+    else:
+        try:
+            sent = await _send_retrying(lambda: msg.reply_voice(
+                voice=audio, caption=plain, caption_entities=entities, reply_markup=reply_markup, **wait))
+        except BadRequest:
+            log.exception("markup entities rejected in caption, sending raw")
+            sent = await _send_retrying(lambda: msg.reply_voice(
+                voice=audio, caption=caption, reply_markup=reply_markup, **wait))
+    # 👍 на голосовой ответ это «ок», как на текст: без строки в журнале
+    # реакция текста не находила и молча терялась (ревизия повторов 09.12.2026, п. 2).
+    _noted(plain, sent)
+    return sent
 
 
 # Ссылки в голос не идут: «эйч-ти-ти-пи двоеточие слэш слэш» слушать незачем.
@@ -421,6 +429,21 @@ def utf16_len(s: str) -> int:
     return len(s.encode("utf-16-le")) // 2
 
 
+def clip_line(text: Any, limit: int) -> str:
+    """Одна строка: пробелы и переводы строк сжаты, длиннее limit обрезана с «…»."""
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def excerpt(text: str, head: int, tail: int) -> str:
+    """Длинный текст в подсказку: первые head знаков и последние tail, середина
+    многоточием. Конец нужен: вопрос мастерской стоит последней строкой итога,
+    а цитата свайпа брала только начало и теряла его (02.12.2026)."""
+    if len(text) <= head + tail:
+        return text
+    return text[:head].rstrip() + "\n…\n" + text[-tail:].lstrip()
+
+
 class _Out:
     """Собирает чистый текст и сущности со смещениями в UTF-16."""
 
@@ -543,7 +566,7 @@ def _is_under(p: Path, root: Path) -> bool:
 
 
 # Файлы, которые Claude запрещено читать (permissions.deny в
-# claude-hook-settings.json), SEND_FILE тоже не отправляет: маркер шёл мимо
+# config/claude-hook-settings.json), SEND_FILE тоже не отправляет: маркер шёл мимо
 # запрета Read, файл не читается инструментом (ревью 12.10.2026).
 _SECRET_DIRS = (".ssh", ".aws")
 _SECRET_FILES = (
@@ -673,20 +696,28 @@ _FENCE_RE = re.compile(r"(?<!`)((?>`{3,}))(?:[^\n]*?(?<!`)\1(?!`)|.*?\n[ \t]*\1)
 
 # Сколько вопросов одного ответа становятся карточками: утро Домового несёт
 # «Ждёт тебя» и предложение по ритму (измеренная боль 11.11.2026: второй
-# вопрос текстом Иван не увидел). Третий и дальше остаются в тексте как есть.
+# вопрос текстом Иван не увидел). Третий и дальше бот дописывает строками
+# «Вопрос: …» (bot._asks_as_text), сырой метки Иван не видит.
 ASK_MAX_CARDS = 2
+# Сколько вопросов итога мастерской идут в личку с кнопками: первый под итогом,
+# остальные своими сообщениями в ответ на него (17.12.2026: разбор задал четыре
+# вопроса, кнопок не было ни у одного, два дошли сырой меткой).
+WS_ASK_MAX = 5
 
 
-def extract_ask_markers(text: str, limit: int = ASK_MAX_CARDS) -> tuple[list[tuple[str, list[str]]], str]:
+def extract_ask_markers(text: str, limit: int | None = ASK_MAX_CARDS) -> tuple[list[tuple[str, list[str]]], str]:
     """До limit валидных <<ASK:...>> по порядку → ([(вопрос, варианты)], текст без них).
+    limit=None: все валидные.
 
     Маркеры в коде (блок ```, одиночный `код`, незакрытый блок) игнорируются:
     Claude может цитировать файл, README или свой же формат, и это не должно
     превращаться в кнопки (одиночный код с 08.11.2026).
     Невалидные маркеры (нет вариантов, слишком длинные) и маркеры сверх limit
-    остаются в тексте как есть — пользователь хотя бы прочитает вопрос.
+    (у limit=None таких нет) остаются в тексте как есть: вопрос хотя бы прочтут.
     """
-    # Диапазоны кода: маркеры внутри них не трогаем.
+    # Диапазоны кода: маркеры внутри них не трогаем (кроме вопроса в кавычках
+    # одной последней строкой: `_unquote_tail_mark`).
+    text = _unquote_tail_mark(_ASK_RE, text)
     fences = _code_spans(text)
 
     def _in_fence(pos: int) -> bool:
@@ -711,7 +742,7 @@ def extract_ask_markers(text: str, limit: int = ASK_MAX_CARDS) -> tuple[list[tup
         if ask in found:
             # Тот же вопрос с теми же вариантами дважды: одна карточка.
             return ""
-        if len(found) >= limit:
+        if limit is not None and len(found) >= limit:
             return m.group(0)
         found.append(ask)
         return ""
@@ -746,9 +777,25 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
 _LOUD_RE = re.compile(r"[ \t]*<<LOUD>>")
 
 
+_TAIL_MARK_RE = re.compile(r"(?<![^\n])[ \t]*`(<<[^`\n]+>>)`\s*\Z")
+
+
+def _unquote_tail_mark(rx: re.Pattern[str], text: str) -> str:
+    """Метка rx в `кавычках` одна на последней строке → без кавычек. Метка в
+    `коде` (рассказ о самом боте) не срабатывает, кроме такой: так модель
+    ставит свою, правила Домового пишут метки в кавычках (15.12.2026 итог
+    мастерской с `<<QUIET>>` в конце пришёл в личку целиком)."""
+    tail = _TAIL_MARK_RE.search(text)
+    if tail and rx.fullmatch(tail.group(1).strip()):
+        return text[:tail.start()] + tail.group(1)
+    return text
+
+
 def _extract_flag_marker(rx: re.Pattern[str], text: str) -> tuple[bool, str]:
     """Метка-флаг вне кода (блоков ``` и `одиночного`) → (да или нет, текст без
-    меток). Метка, упомянутая в `коде` (рассказ о самом боте), не срабатывает."""
+    меток); метка в кавычках последней строкой считается (`_unquote_tail_mark`)."""
+    orig = text
+    text = _unquote_tail_mark(rx, text)
     fences = _code_spans(text)
     found = False
 
@@ -761,7 +808,7 @@ def _extract_flag_marker(rx: re.Pattern[str], text: str) -> tuple[bool, str]:
 
     cleaned = rx.sub(_sub, text)
     if not found:
-        return False, text
+        return False, orig
     return True, cleaned.strip()
 
 
@@ -811,19 +858,21 @@ def extract_later_marker(text: str) -> tuple[tuple[str, str] | None, str]:
     ответа не срабатывает (ревью 04.11.2026). Без «|», с пустой частью или
     длинным текстом маркер остаётся в тексте как есть, другие тоже.
     """
+    orig = text
+    text = _unquote_tail_mark(_LATER_RE, text)
     fences = _code_spans(text)
     marks = [m for m in _LATER_RE.finditer(text)
              if not any(start <= m.start() < end for start, end in fences)]
     if not marks:
-        return None, text
+        return None, orig
     m = marks[-1]
     line_head = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
     if text[m.end():].strip() or line_head.lstrip().startswith(">"):
-        return None, text
+        return None, orig
     spec, sep, about = m.group(1).partition("|")
     spec, about = spec.strip(), about.strip()
     if not sep or not spec or not about or len(about) > LATER_MAX_ABOUT_LEN:
-        return None, text
+        return None, orig
     cleaned = text[:m.start()] + text[m.end():]
     return (spec, about), re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
@@ -855,8 +904,7 @@ async def send_cost_footer(
     notes: list[str] | tuple[str, ...] = (),
 ) -> bool:
     """Короткий футер: цена ответа, сессии и контекст. model_note это
-    напоминание о недефолтной модели ветки («🤖 opus ⏳»), пусто на дефолте;
-    в теме задачи к нему дописан расход задачи («задача ≈$1.35»).
+    напоминание о недефолтной модели ветки («🤖 opus ⏳»), пусто на дефолте.
     warn_reset=False убирает подсказку про /reset: в теме с автосжатием
     разговор сжимает сам CLI (решение Ивана 21.10.2026).
 
@@ -887,12 +935,14 @@ def _cost_line(cfg: Config, result: ClaudeResult, model_note: str, warn_reset: b
     """Строка расхода футера; пусто, если сказать нечего."""
     if not cfg.show_cost_footer or result.session_cost_usd <= 0:
         return ""
-    warn = warn_reset and cfg.context_warn_tokens > 0 and result.context_tokens >= cfg.context_warn_tokens
-    # Дешёвый ответ без строки (решение Ивана 22.10.2026); строка остаётся,
-    # если есть что сказать: большой контекст, недефолтная модель, расход задачи.
-    if (result.cost_usd is not None and result.cost_usd < getattr(cfg, "cost_footer_min_usd", 0.0)
-            and not warn and not model_note):
+    # Строка только при большом контексте, когда пора решать про /reset (слова
+    # Ивана 03.12.2026). До того порог цены ответа (22.10.2026) не действовал:
+    # пометка закреплённой модели лички давала строку почти после каждого хода.
+    # 0: строка у каждого ответа.
+    big = cfg.context_warn_tokens > 0 and result.context_tokens >= cfg.context_warn_tokens
+    if cfg.context_warn_tokens > 0 and not big:
         return ""
+    warn = warn_reset and big
     if result.cost_usd is not None:
         cost = _("💸 ${cost:.2f} (сессия ${session:.2f})").format(
             cost=result.cost_usd, session=result.session_cost_usd)
@@ -1006,7 +1056,30 @@ def _fit_utf16(text: str, limit: int) -> int:
     return len(text)
 
 
-def split_for_telegram(text: str, limit: int) -> list[str]:
+def _cut_at(remaining: str, fit: int) -> int:
+    cut = remaining.rfind("\n", 0, fit)
+    return fit if cut < fit // 2 else cut  # мало что выиграли: режем жёстко
+
+
+def _open_fence(chunk: str) -> str | None:
+    """Кусок кончается внутри блока кода (пары ``` как в render_markup):
+    начало, которым блок открыть заново в следующем куске, иначе None."""
+    pos = 0
+    for m in _FENCE_BLOCK_RE.finditer(chunk):
+        pos = m.end()
+    i = chunk.find("```", pos)
+    if i < 0:
+        return None
+    lang = re.match(r"```([\w+#.-]+)?", chunk[i:])
+    end = i + lang.end()
+    # Язык только перед переводом строки, как в _FENCE_BLOCK_RE.
+    return f"```{lang.group(1) or ''}\n" if lang.group(1) and chunk[end:end + 1] in ("\n", "") else "```\n"
+
+
+def split_for_telegram(text: str, limit: int, *, fences: bool = False) -> list[str]:
+    """fences: куски размечаются по отдельности (render_markup), поэтому блок
+    кода, разрезанный на стыке, закрывается в конце куска и открывается заново
+    в начале следующего (ревью 09.12.2026, Н3)."""
     # Лимит Telegram в единицах UTF-16, эмодзи вне BMP по две: кусок по
     # числу знаков отвергался целиком (аудит очереди 31.10.2026).
     if utf16_len(text) <= limit:
@@ -1014,9 +1087,18 @@ def split_for_telegram(text: str, limit: int) -> list[str]:
     out: list[str] = []
     remaining = text
     while (fit := max(_fit_utf16(remaining, limit), 1)) < len(remaining):
-        cut = remaining.rfind("\n", 0, fit)
-        if cut < fit // 2:  # мало что выиграли — режем жёстко
-            cut = fit
+        cut = _cut_at(remaining, fit)
+        reopen = _open_fence(remaining[:cut]) if fences else None
+        if reopen is not None:  # место под закрывающую «\n```»
+            cut = _cut_at(remaining, max(_fit_utf16(remaining, limit - 4), 1))
+            reopen = _open_fence(remaining[:cut])
+        # Кусок должен продвинуть текст дальше заново открытого начала.
+        if reopen is not None and cut > len(reopen):
+            out.append(remaining[:cut] + "\n```")
+            rest = remaining[cut:].lstrip("\n")
+            # Резка ровно перед закрывающей: блок закрыт, заново не открывать.
+            remaining = rest[3:].lstrip("\n") if rest.startswith("```") else reopen + rest
+            continue
         out.append(remaining[:cut])
         remaining = remaining[cut:].lstrip("\n")
     if remaining:

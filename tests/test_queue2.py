@@ -32,7 +32,7 @@ class _VoiceBase(_Base):
         self.heard = "Стоп."
         self.killed: list = []
 
-        async def transcribe(_client, _cfg, _path: Path) -> str:
+        async def transcribe(_client, _cfg, _path: Path, _duration=None) -> str:
             return self.heard
 
         async def term(_key, proc, **_kw):
@@ -219,8 +219,9 @@ class DrainDeferTests(_Base):
         [job] = _drained(self.bot_data["at_jobs"])
         self.assertLess(job["prompt"].index("раннее"), job["prompt"].index("позднее"))
 
-    async def test_button_answer_keeps_old_refusal(self) -> None:
-        # Ответ кнопкой это данные под свою сессию: в отложенные не идёт.
+    async def test_button_without_question_keeps_old_refusal(self) -> None:
+        # Кнопка без вопроса (✅ отклика, 👍): в отложенные не идёт. Ответ на
+        # вопрос кнопкой идёт: test_drain_pick_2026_12_17.py.
         self.bot_data["draining"] = True
         msg = await self.dispatch("вариант", from_callback=True)
         self.assertEqual(_drained(self.bot_data["at_jobs"]), [])

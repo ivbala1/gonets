@@ -104,7 +104,7 @@ class HookFailClosedTests(unittest.TestCase):
         self.assertEqual(post.call_args.args[0], "http://[::1]:8788/approve")
 
     def test_crash_in_module_run_denies(self) -> None:
-        # Настоящий запуск `python -m`, как в claude-hook-settings.json: JSON
+        # Настоящий запуск `python -m`, как в config/claude-hook-settings.json: JSON
         # не словарём роняет main(), последний рубеж печатает deny с кодом 0.
         root = Path(__file__).resolve().parents[1]
         env = {**os.environ, "PYTHONPATH": str(root / "src")}
@@ -355,12 +355,11 @@ class SurvivedMutationTests(unittest.TestCase):
         parts = replies.split_for_telegram("a" * 8 + "\n\n\n" + "b" * 8, 10)
         self.assertEqual(parts, ["a" * 8 + "\n", "b" * 8])
 
-    def test_run_end_drops_plan_grant(self) -> None:
+    def test_run_end_drops_run(self) -> None:
         run_id = runs.start("sid-mut")
-        self.assertTrue(runs.grant_plan("sid-mut", run_id, "aid"))
+        self.assertEqual(runs.current("sid-mut"), run_id)
         runs.end("sid-mut", run_id)
-        self.assertNotIn(run_id, runs._plans)
-        self.assertIsNone(runs.plan_for("sid-mut"))
+        self.assertNotIn("sid-mut", runs._active)
 
 
 if __name__ == "__main__":

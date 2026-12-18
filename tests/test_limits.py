@@ -330,7 +330,7 @@ class HoldTests(_HoldBase):
         self.assertEqual(self.ctx.jobs, [])
         self.assertEqual(self.msg.reply_text.await_count, 1)
 
-    async def test_task_and_plan_runs_are_not_moved(self) -> None:
+    async def test_unmovable_runs_are_not_moved(self) -> None:
         now = time.time()
         limits.record(windows(99, 40, five_reset=now + 1800), observed_at=now)
         self.assertTrue(await self.hold(movable=False))
@@ -472,22 +472,6 @@ class DispatchTests(_Base):
         self.assertEqual(self.jobs[0]["limit_retry"], 1)
         self.assertRegex(self.send_reply_text.await_args.args[2], msg_re(WILL_CONTINUE))
 
-    async def test_plan_after_limit_is_not_moved_or_sent_to_codex(self) -> None:
-        self.cfg.codex_bin = "codex"
-        self.cfg.codex_fallback = True
-        reset = time.time() + 900
-
-        async def failed(_bin, chat_key, _cid, _tid, prompt, store, **kw):
-            return ClaudeResult(text="⚠️ claude error", session_id="s", is_error=True,
-                                limit_hit=True, limit_reset=reset)
-
-        with patch.object(botmod, "run_claude", failed), \
-                patch.object(botmod, "_codex_as_claude_result", AsyncMock()) as codex:
-            await self.dispatch("план", permission_mode="plan")
-        codex.assert_not_awaited()
-        self.assertEqual(self.jobs, [])
-        self.assertRegex(self.send_reply_text.await_args.args[2], msg_re(RETRY_AFTER))
-
     async def test_other_chat_limit_talks_read_only_never_with_write_sandbox(self) -> None:
         self.cfg.codex_bin = "codex"
         self.cfg.codex_fallback = True
@@ -506,7 +490,7 @@ class DispatchTests(_Base):
         self.assertEqual(self.jobs, [])
 
     async def test_fallback_write_sandbox_only_for_ivan_text(self) -> None:
-        # Запасной путь с записью только у текста Ивана; фон, кнопки и план
+        # Запасной путь с записью только у текста Ивана; фон и кнопки
         # на чтение, что бы ни стояло в настройке (проект шага 1, 2.1).
         self.cfg.codex_bin = "codex"
         self.cfg.codex_fallback = True
@@ -516,14 +500,89 @@ class DispatchTests(_Base):
             return ClaudeResult(text="⚠️ claude error", session_id="s", is_error=True, api_error_status=503)
 
         cases = [({}, "workspace-write"), ({"unattended": True}, "read-only"),
-                 ({"from_callback": True}, "read-only"), ({"expect_epoch": 0}, "read-only"),
-                 ({"expect_plan": 0}, "read-only"), ({"permission_mode": "plan"}, "read-only")]
+                 ({"from_callback": True}, "read-only"), ({"expect_epoch": 0}, "read-only")]
         for kw, want in cases:
             with self.subTest(kw=kw), patch.object(botmod, "run_claude", down), \
                     patch.object(botmod, "_codex_as_claude_result",
                                  AsyncMock(return_value=ClaudeResult(text="GPT"))) as codex:
                 await self.dispatch("сделай", **kw)
                 self.assertEqual(codex.await_args.kwargs["sandbox"], want)
+
+    async def test_stop_during_limit_codex_sets_no_retry(self) -> None:
+        # Ревью 09.12.2026, С1: «стоп», пока по лимиту отвечает GPT, гасит
+        # Codex; погашенный Codex с ошибкой не ставит повтор Claude после
+        # сброса, и вслед «Остановлено» лишний ответ не уходит.
+        self.cfg.codex_bin = "codex"
+        self.cfg.codex_fallback = True
+        reset = time.time() + 900
+
+        async def failed(_bin, chat_key, _cid, _tid, prompt, store, **kw):
+            return ClaudeResult(text="⚠️ claude error", session_id="s", is_error=True,
+                                limit_hit=True, limit_reset=reset)
+
+        async def stopped_codex(cfg, prompt, *, chat_key, **kw):
+            botmod._mark_user_stop(self.ctx, chat_key)
+            return ClaudeResult(text="⚠️ лимит → GPT\n\n⛔ отменено", is_error=True)
+
+        with patch.object(botmod, "run_claude", failed), \
+                patch.object(botmod, "_codex_as_claude_result", stopped_codex):
+            await self.dispatch("запиши в дневник")
+        self.assertEqual(self.jobs, [])
+        self.send_reply_text.assert_not_awaited()
+
+    async def test_stop_as_codex_finishes_drops_todo_mark_without_retry(self) -> None:
+        # Ревью Opus 09.12.2026: «стоп» в миг, когда Codex уже дописал ответ с
+        # меткой поручений. Повтора нет, служебная метка в чат не уходит.
+        self.cfg.codex_bin = "codex"
+        self.cfg.codex_fallback = True
+        reset = time.time() + 900
+
+        async def failed(_bin, chat_key, _cid, _tid, prompt, store, **kw):
+            return ClaudeResult(text="⚠️ claude error", session_id="s", is_error=True,
+                                limit_hit=True, limit_reset=reset)
+
+        async def done_codex(cfg, prompt, *, chat_key, **kw):
+            botmod._mark_user_stop(self.ctx, chat_key)
+            return ClaudeResult(text=f"GPT: запишу потом\n{botmod.LIMIT_TODO_MARK}")
+
+        with patch.object(botmod, "run_claude", failed), \
+                patch.object(botmod, "_codex_as_claude_result", done_codex):
+            await self.dispatch("запиши в дневник")
+        self.assertEqual(self.jobs, [])
+        sent = self.send_reply_text.await_args.args[2]
+        self.assertIn("GPT: запишу потом", sent)
+        self.assertNotIn(botmod.LIMIT_TODO_MARK, sent)
+
+    async def test_stop_during_unavailable_codex_sends_no_gpt_reply(self) -> None:
+        # Та же причина: Claude недоступен, «стоп» гасит запасной Codex.
+        self.cfg.codex_bin = "codex"
+        self.cfg.codex_fallback = True
+
+        async def down(_bin, chat_key, _cid, _tid, prompt, store, **kw):
+            return ClaudeResult(text="⚠️ claude error", session_id="s", is_error=True, api_error_status=503)
+
+        async def stopped_codex(cfg, prompt, *, chat_key, **kw):
+            botmod._mark_user_stop(self.ctx, chat_key)
+            return ClaudeResult(text="⚠️ claude недоступен → GPT\n\n⛔ отменено", is_error=True)
+
+        with patch.object(botmod, "run_claude", down), \
+                patch.object(botmod, "_codex_as_claude_result", stopped_codex):
+            await self.dispatch("сделай")
+        self.send_reply_text.assert_not_awaited()
+
+    async def test_stop_during_manual_gpt_sends_no_codex_error(self) -> None:
+        # Ревью 09.12.2026 (BACKLOG): ручной «gpt: …» не ставил отметку рана,
+        # и после «стоп» в чат шёл «🧠 GPT (codex)» с ошибкой погашенного Codex.
+        self.cfg.codex_bin = "codex"
+
+        async def stopped_codex(cfg, prompt, *, chat_key, **kw):
+            botmod._mark_user_stop(self.ctx, chat_key)
+            return ClaudeResult(text="🧠 GPT (codex)\n\n⛔ отменено (signal -15)", is_error=True)
+
+        with patch.object(botmod, "_codex_as_claude_result", stopped_codex):
+            await self.dispatch("gpt: вопрос")
+        self.send_reply_text.assert_not_awaited()
+        self.assertEqual(botmod._run_stops(self.ctx), {})
 
     async def test_broken_reserve_check_does_not_block_the_message(self) -> None:
         with patch.object(botmod.limits, "reserve", side_effect=RuntimeError("x")):

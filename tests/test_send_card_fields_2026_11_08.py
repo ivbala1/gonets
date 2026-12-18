@@ -202,6 +202,8 @@ class NotASendTests(unittest.TestCase):
     NOT_SENDS = ("mcp__telegram__send_typing", "mcp__telegram__get_send_as",
                  "mcp__telegram__get_scheduled_messages", "mcp__telegram__delete_scheduled_message",
                  "mcp__telegram__wait_for_new_message",
+                 "mcp__telegram__edit_chat_photo", "mcp__telegram__edit_chat_title",
+                 "mcp__telegram__edit_chat_about", "mcp__telegram__edit_forum_topic",
                  "mcp__claude_ai_Slack__slack_send_message_draft",
                  "mcp__plugin_operations_slack__slack_send_message_draft")
 
@@ -217,13 +219,15 @@ class NotASendTests(unittest.TestCase):
 
     def test_real_sends_still_cards(self) -> None:
         for tool in ("mcp__telegram__send_message", "mcp__telegram__edit_message",
+                     "mcp__claude_ai_Slack__slack_edit_message", "mcp__telegram__edit_admin_rights",
                      "mcp__telegram__send_scheduled_message", "mcp__telegram__send_reaction",
                      "mcp__telegram__create_poll", "mcp__claude_ai_Gmail__send_draft",
                      "mcp__claude_ai_Slack__slack_send_message",
                      "mcp__plugin_engineering_slack__slack_send_message"):
             with self.subTest(tool=tool):
                 self.assertTrue(outbound.is_send(tool))
-                if not tool.endswith("create_poll"):  # опрос ловит только is_send
+                # опрос и права админа ловит только is_send
+                if not tool.endswith(("create_poll", "edit_admin_rights")):
                     self.assertTrue(serious.sends(serious.send_reasons(tool, {})))
 
 

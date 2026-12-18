@@ -327,12 +327,6 @@ class BotWarmTests(unittest.IsolatedAsyncioTestCase):
         await botmod._warm_tick(self.ctx)  # новое задание до срока
         self.assertEqual(self.pings, [])
 
-    def test_plan_run_drops_mark(self) -> None:
-        self._after_run()
-        botmod._warm_forget(self.ctx.application, "183")
-        self.assertNotIn("183", self.bot_data["warm"])
-        self.assertTrue(all(j.removed for j in self.jq.named))
-
     def test_run_without_claude_keeps_previous_mark(self) -> None:
         self._after_run()
         mark = dict(self.bot_data["warm"]["183"])
@@ -521,12 +515,6 @@ class BotWarmTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._restart(), 0)
         self.assertEqual(self.jq.jobs, [])
 
-    def test_forget_removes_saved_mark(self) -> None:
-        self.cfg.state_dir = Path(self.tmp.name)
-        self._after_run()
-        botmod._warm_forget(self.ctx.application, "183")
-        self.assertEqual(self._saved(), {})
-
 
 
 class _Status:
@@ -547,8 +535,7 @@ class _Status:
 
 
 class DispatchWarmTests(unittest.IsolatedAsyncioTestCase):
-    """Место запуска: обычный ран ставит отметку, ран plan снимает её до
-    себя, даже если упадёт (ревью Codex 19.10)."""
+    """Место запуска: обычный ран ставит отметку."""
 
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -596,7 +583,6 @@ class DispatchWarmTests(unittest.IsolatedAsyncioTestCase):
             "send_reply_text": AsyncMock(),
             "send_files": AsyncMock(),
             "send_cost_footer": AsyncMock(),
-            "_send_plan_card": AsyncMock(),
         }.items():
             p = patch.object(botmod, name, value)
             p.start()
@@ -610,14 +596,10 @@ class DispatchWarmTests(unittest.IsolatedAsyncioTestCase):
         )
         await botmod._dispatch_to_claude(update, self.ctx, "x", send_voice_reply=False, **kw)
 
-    async def test_run_marks_and_failed_plan_run_drops(self) -> None:
+    async def test_run_marks(self) -> None:
         await self._run()
         self.assertEqual(self.bot_data["warm"]["1"]["sid"], MAIN)
         self.assertEqual([j[1] for j in self.jq.jobs], ["warm:1"])
-        self.run_fails = True
-        await self._run(permission_mode="plan")
-        self.assertNotIn("1", self.bot_data["warm"])
-        self.assertTrue(all(j.removed for j in self.jq.named))
 
 
 if __name__ == "__main__":

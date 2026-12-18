@@ -241,8 +241,7 @@ class UntrustedSessionDispatchTests(unittest.IsolatedAsyncioTestCase):
         upd.effective_chat = SimpleNamespace(id=1, type="private")
         try:
             for name, value in {
-                "_handoff_reply": AsyncMock(return_value=False), "_is_task_ask_reply": lambda *a: False,
-                "_task_touch": AsyncMock(return_value=False), "_gather_take": lambda *a: None,
+                "_handoff_reply": AsyncMock(return_value=False), "_gather_take": lambda *a: None,
                 "_terminate_and_wait": AsyncMock(side_effect=died), "_news_context": lambda c, m, t: t,
                 "_dispatch_to_claude": AsyncMock(),
             }.items():
@@ -427,14 +426,6 @@ class UntrustedSessionDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(botmod._card_msg_matches(picked, SimpleNamespace(chat=SimpleNamespace(id=5), message_id=9)))
         self.assertFalse(botmod._card_msg_matches(picked, SimpleNamespace(chat=SimpleNamespace(id=6), message_id=9)))
         self.assertTrue(botmod._card_msg_matches({}, None))
-
-    async def test_limit_refusal_names_dropped_plan(self) -> None:
-        upd = self._update()
-        with patch.object(botmod, "_limit_hold", AsyncMock(return_value=True)):
-            await botmod._dispatch_to_claude(upd, self.ctx, "ответ", send_voice_reply=False, from_callback=True,
-                                             expect_epoch=0, ask_ref={"dropped_plan": True})
-        self.assertIn(_("Проект решения снят, как после твоего сообщения; ответь текстом."),
-                      upd.message.reply_text.await_args.args[0])
 
     async def test_card_epoch_taken_under_lock(self) -> None:
         # /reset, пока ответ с вопросом уходил после замка: карточка получила бы

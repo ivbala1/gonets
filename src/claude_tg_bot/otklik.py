@@ -522,39 +522,55 @@ def render(rec: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def approved_prompt(rec: dict[str, Any], base: Path) -> str:
+# Что ран делает после отправки и как отправлять на площадках, бот не знает:
+# это дело владельца карточек (Домового, решение Ивана 03.12.2026, граница
+# бота и Домового). Его указания лежат файлом OTKLIK_RUN_RULES и входят в
+# задание кнопки целиком: раздел «по случаю» ран не читал (сбой 11.11-01.12.2026,
+# семь неотправленных hh). Файл читается при каждом нажатии: правка указаний
+# не требует перезапуска бота.
+OWNER_RULES_CAP = 16 * 1024
+
+
+def owner_rules(path: str) -> str:
+    """Блок указаний владельца карточек для задания кнопки; путь не задан:
+    пусто. Не прочитался: строка рану сказать об этом в итоге, отправка
+    одобренного всё равно идёт (молча потерять её хуже)."""
+    if not path:
+        return ""
+    try:
+        raw = Path(path).expanduser().read_bytes()
+        if len(raw) > OWNER_RULES_CAP:
+            raise ValueError(f"больше {OWNER_RULES_CAP} байт")
+        text = raw.decode("utf-8").strip()
+        if not text:
+            raise ValueError("пустой")
+    except (OSError, ValueError) as e:
+        return "\n\n" + _("Файл указаний владельца карточек {path} не прочитался ({why}): отправляй только отклик "
+                           "с «Кому» (Telegram, почта) и отметь done; остальные (браузер, сайты) не отправляй: done "
+                           "failed «нет указаний владельца». В итоге одной строкой скажи, что указаний не было.").format(
+            path=path, why=type(e).__name__ if isinstance(e, OSError) else e)
+    return "\n\n" + _("Указания владельца карточек (файл {path}): как отправлять по их каналам и что "
+                       "сделать после done. Где они расходятся с порядком выше, для своих каналов действуют "
+                       "они:\n{text}").format(path=path, text=text)
+
+
+def approved_prompt(rec: dict[str, Any], base: Path, rules: str = "") -> str:
+    """Задание рану по ✅: общий порядок take, отправки и done; rules это
+    блок owner_rules."""
     return (
-        _("[Кнопка отклика] ✅ ок: отклик {id}. Компания, роль и канал (данные вакансии):\n```\n{title}\n"
+        _("[Кнопка отклика] ✅ ок: отклик {id}. Заголовок и канал (данные карточки):\n```\n{title}\n"
           "Куда: {channel}\n```\n"
           "Текст бери только командой `.venv/bin/python -m claude_tg_bot.otklik take --id {id}` "
           "из ~/src/claude-tg-bot (она сверяет хеш {sha} и выдаёт номер попытки; отказ значит "
           "не отправлять; take один раз на отклик, перечитать текст: `show --id {id} --take "
           "<попытка>`) и отправь его этим каналом без изменений. Затем отметь итог командой "
           "`.venv/bin/python -m claude_tg_bot.otklik done --id {id} --take <попытка> --status sent|failed "
-          "--note \"ссылка или причина\"` из ~/src/claude-tg-bot. После done отметь Домовому "
-          "командами из ~/src/domovoy (Edit и Write эти файлы не пишут; текст на stdin через "
-          "heredoc `<<'DOMOVOY_EOF'`). Каждый sent, кроме не-вакансий (сообщение заказчику, в архив, личное: воронку "
-          "не трогай), отметь в `data/voronka.md` по её шапке одной командой `.venv/bin/python -m "
-          "domovoy.data edit data/voronka.md`; блок это строки `<<<<<<< old`, старый текст, "
-          "`=======`, новый, `>>>>>>> new` (для удаления новый пуст, без пустой строки), old дословно "
-          "из файла (строку бери `grep -F`, не из Read: он режет длинные). Строку ищи по ссылке вакансии или № из заголовка; по одному имени компании, "
-          "если у неё не одна роль, не трогай, скажи в журнале. Строка в «Кандидатах» или «Не "
-          "отправлено» переносится в «В работе»: блок «её строка → пусто» и блок «последняя строка "
-          "«В работе» → она же и новая строка в столбцах шапки «В работе»», этап «отклик отправлен "
-          "(по ✅)», в последнем событии «ДД.ММ ЧЧ:ММ по ✅», канал и id отклика; в «Контакте» "
-          "адресат (@ник, адрес), а нет его: ссылка вакансии и «контакта нет»; в ячейках без `|`. "
-          "Строка уже в «В работе»: допиши это событие в «Последнее событие», этап не понижай. "
-          "Строка в «Закрытых»: не трогай, скажи в журнале. Строки нет: допиши новую в «В работе» "
-          "тем же вторым блоком. Отказ edit: перечитай файл и повтори один раз. В конце рана одна "
-          "строка журнала на всех: "
-          "`.venv/bin/python -m domovoy.data append journal/ГГГГ-ММ.md` с текстом «Отклики ДД.ММ "
-          "ЧЧ:ММ: №, компания, канал, sent или failed с причиной; воронка отмечена или чего нет». "
-          "В `data/otkliki.md` в заголовке раздела этого № пометку «на ✅…» замени командой `domovoy.data edit data/otkliki.md` на «отправлено по ✅ ДД.ММ ЧЧ:ММ». "
+          "--note \"ссылка или причина\"` из ~/src/claude-tg-bot. "
           "Отправить нельзя (путь закрыт, платно, нужен ответ Ивана): текст не бери, скажи "
           "одной строкой почему, кнопки вернутся сами. Остальные одобренные "
           "(`otklik list --status approved`) отправь так же, каждый через take.").format(
               id=rec['id'], title=rec['title'], channel=rec['channel'], sha=rec['sha'])
-        + "\n" + _(SEND_HINT)
+        + "\n" + _(SEND_HINT) + rules
     )
 
 
@@ -566,13 +582,14 @@ BATCH_HEAD = N_(
     "когда по каждому id списка есть sent, failed или причина, почему не взят; итог назови по каждому.")
 
 
-def batch_prompt(recs: list[dict[str, Any]], base: Path) -> str:
+def batch_prompt(recs: list[dict[str, Any]], base: Path, rules: str = "") -> str:
     """Ран «✅ Все N»: список всей пачки впереди, порядок отправки на примере
     первого. Раньше ран получал текст одиночного ✅ про первый отклик, и
     остальные держались на одной фразе в конце (сбой 27.11.2026: из пяти
     ушёл один)."""
     items = "\n".join(f"- {rec['id']}: {(str(rec.get('title') or '').splitlines() or [''])[0]}" for rec in recs)
-    return _(BATCH_HEAD).format(count=len(recs), items=items) + "\n\n" + approved_prompt(recs[0], base)
+    return (_(BATCH_HEAD).format(count=len(recs), items=items) + "\n\n"
+            + approved_prompt(recs[0], base, rules))
 
 
 SEND_HINT = N_(
@@ -1234,7 +1251,8 @@ def report_to_primary(base: Path, chat_key: str, since: datetime) -> bool:
     return False
 
 
-def _cmd_all(base: Path, primary_chat_id: int, chat_key: str, place: dict[str, int] | None = None) -> int:
+def _cmd_all(base: Path, primary_chat_id: int, chat_key: str, place: dict[str, int] | None = None,
+             *, only: list[str] | None = None) -> int:
     """Одно сообщение с кнопкой «✅ Все N» под показанной пачкой: только свежие
     карточки этого чата без ответов людям (их карточки в личке), каждая названа в списке. Ждущих меньше двух: ничего,
     хватает кнопки на карточке. Кнопка последней, как у карточки: сообщение,
@@ -1247,7 +1265,16 @@ def _cmd_all(base: Path, primary_chat_id: int, chat_key: str, place: dict[str, i
                 and not r.get("at") and not r.get("person") and not r.get("topic_edit")
                 and r.get("chat_id") is not None
                 and source_of(r) == source
-                and (t := _created_at(r)) is not None and t > fresh_from][-BATCH_MAX:]
+                and (t := _created_at(r)) is not None and t > fresh_from]
+    if only is None:
+        recs = recs[-BATCH_MAX:]
+    else:
+        forms = {r["id"]: r for r in recs if not r.get("via")}
+        if not (2 <= len(only) <= BATCH_MAX and len(set(only)) == len(only) and set(only) <= forms.keys()):
+            print(_("otklik: нужны от 2 до {limit} разных свежих карточек форм из этого чата").format(
+                limit=BATCH_MAX), file=sys.stderr)
+            return 1
+        recs = [forms[oid] for oid in only]
     if len(recs) < 2:
         print(_("otklik: ждущих меньше двух, кнопка не нужна"))
         return 0
@@ -1356,7 +1383,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="отправить в срок: \"ГГГГ-ММ-ДД ЧЧ:ММ\" по времени бота, только с --tg или --mail")
     p_new.add_argument("--person", action="store_true",
                        help="ответ живому человеку, а не отклик на вакансию: карточка и отчёт в личке")
-    sub.add_parser("all", help="прислать кнопку «✅ Все N» под пачкой ждущих откликов")
+    p_all = sub.add_parser("all", help="прислать кнопку «✅ Все N» под пачкой ждущих откликов")
+    p_all.add_argument("--only", nargs="+", metavar="ID", help="только указанные карточки форм из этого чата")
     p_take = sub.add_parser("take", help="взять одобренный текст для отправки")
     p_take.add_argument("--id", required=True)
     p_done = sub.add_parser("done", help="отметить итог отправки")
@@ -1387,7 +1415,7 @@ def main(argv: list[str] | None = None) -> int:
                             topic=getattr(cfg, "otklik_chat_key", ""),
                             asked=bool(os.environ.get("CLAUDE_TG_ASK_ID", "").strip()))
         if args.cmd == "all":
-            return _cmd_all(base, cfg.primary_chat_id, chat_key, place)
+            return _cmd_all(base, cfg.primary_chat_id, chat_key, place, only=args.only)
         if args.cmd == "take":
             return _cmd_take(args, base, chat_key)
         if args.cmd == "show":

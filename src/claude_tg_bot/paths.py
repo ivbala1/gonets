@@ -37,4 +37,4 @@ def state_dir() -> Path:
 
 def hook_settings() -> Path:
     """Настройки хука подтверждения для claude (`CLAUDE_HOOK_SETTINGS`)."""
-    return env_path("CLAUDE_HOOK_SETTINGS", "claude-hook-settings.json")
+    return env_path("CLAUDE_HOOK_SETTINGS", "config/claude-hook-settings.json")

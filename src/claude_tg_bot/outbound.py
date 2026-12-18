@@ -63,7 +63,11 @@ _SERVERS = frozenset({"telegram", "claude_ai_Gmail", "claude_ai_Slack"})
 # 31.10.2026. Telegram плагина отвечает своим ботом в разрешённые чаты, а не
 # аккаунтом Ивана: не сюда.
 _PLUGIN_RE = re.compile(r"plugin_[\w.-]+_(?:gmail|slack)", re.IGNORECASE)
-_VERB_RE = re.compile(r"(?:[a-z]+_)?(?:send|reply|forward|edit|post|schedule)[a-z_]*")
+# edit_chat_photo, edit_chat_title, edit_chat_about, edit_forum_topic меняют
+# чат или тему, текста людям нет: не отправка (слово Ивана 11.12.2026: фото
+# группы шло карточкой «отправка людям»). edit_message и edit_admin_rights
+# (права людям) остаются карточкой.
+_VERB_RE = re.compile(r"(?:[a-z]+_)?(?:send|reply|forward|edit(?!_chat_|_forum_)|post|schedule)[a-z_]*")
 # Отправка, содержимое которой карточка показать не может: пересылка
 # (переслать можно что угодно из чужого чата) и письмо по номеру черновика
 # (сам черновик пишется без карточки). Такое бот отклоняет сразу.
@@ -919,6 +923,16 @@ def mailsend_check(cmd: str, cwd: str | None) -> tuple[str, Any]:
                         for a in letter.attachments],
         "digest": letter.digest(),
     }
+
+
+def mailsend_with_approval(cmd: str, approval_id: str) -> str | None:
+    """Команда письма простой формой с ключом `--approval <номер>` сразу за
+    именем модуля (вопрос в приложении, approval._app_ask). Не та форма: None."""
+    cmd = _join_lines(cmd)
+    m = _MAILSEND_START_RE.match(cmd)
+    if m is None:
+        return None
+    return f"{cmd[:m.end()]} --approval {approval_id}{cmd[m.end():]}"
 
 
 def _human_size(size: int) -> str:

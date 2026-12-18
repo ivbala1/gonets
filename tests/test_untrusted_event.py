@@ -511,8 +511,8 @@ class SharedSecretWarningTests(unittest.TestCase):
 def _hook_settings_path() -> Path:
     """Настройки хука репозитория; в открытой копии есть только пример."""
     root = Path(__file__).resolve().parents[1]
-    path = root / "claude-hook-settings.json"
-    return path if path.exists() else root / "claude-hook-settings.example.json"
+    path = root / "config" / "claude-hook-settings.json"
+    return path if path.exists() else root / "config" / "claude-hook-settings.example.json"
 
 
 class HookSettingsDenyEnvTests(unittest.TestCase):

@@ -276,10 +276,13 @@ def file_lock(lock_path: Path) -> Iterator[None]:
 def locked(path: Path, *, lock_path: Path | None = None, indent: int | None = 1) -> Iterator[dict]:
     """Словарь из файла под замком: блок меняет его, запись при изменении.
     Нечитаемый файл или не словарь это отказ (ValueError/OSError), а не пустой:
-    иначе запись затёрла бы всё, что в нём было. Исключение в блоке: не пишем."""
+    иначе запись затёрла бы всё, что в нём было. Пустой файл (обрыв питания
+    без fsync) пустой словарь, как у `read_dict`: терять в нём нечего, а отказ
+    держал бы реестр до ручного удаления. Исключение в блоке: не пишем."""
     path = Path(path)
     with file_lock(lock_path or path.with_name(path.name + ".lock")):
-        data = json.loads(path.read_bytes().decode("utf-8")) if path.is_file() else {}
+        raw = path.read_bytes() if path.is_file() else b""
+        data = json.loads(raw.decode("utf-8")) if raw.strip() else {}
         if not isinstance(data, dict):
             raise ValueError(f"{path}: не словарь")
         before = dumps(data, indent=indent)

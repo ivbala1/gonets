@@ -1,7 +1,9 @@
 """Строка «⌛ Пробуждение устарело» всегда без звука, как на main. Оба места
 вызова: срок вышел в очереди (_event_wake) и пока бот лежал (_events_resume).
 Мастерская: после строки «устарело» вторая «🛠 ... не запустилось» не идёт, а
-когда идёт (лимит, сбой), звук по тишине (silent) события."""
+когда идёт (лимит, сбой), звук по тишине (silent) события. Обычная тема (не
+личка и не фоновая): о сроке, отказе, сбое и обрыве ещё строка в личку с именем
+темы (решение Ивана 30.11.2026)."""
 from __future__ import annotations
 
 import asyncio
@@ -18,9 +20,16 @@ from claude_tg_bot import events, tg_events
 WORKSHOP = "-100:7"
 
 
-def _app(state_dir: Path, workshop: str = "") -> SimpleNamespace:
+def _app(state_dir: Path, workshop: str = "", names: dict | None = None) -> SimpleNamespace:
     cfg = SimpleNamespace(state_dir=state_dir, primary_chat_id=1, workshop_chat_key=workshop)
-    return SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()), bot_data={"cfg": cfg})
+    return SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()),
+                           bot_data={"cfg": cfg, "topic_names": names or {}})
+
+
+def _split(send: AsyncMock) -> tuple[list, list]:
+    """Вызовы отправки: в личку (чат 1) и в остальные чаты."""
+    calls = send.await_args_list
+    return [c for c in calls if c.args[0] == 1], [c for c in calls if c.args[0] != 1]
 
 
 def _rec(silent: bool | None, **kw) -> dict:
@@ -46,11 +55,43 @@ class ExpiredNoteTests(unittest.TestCase):
     def test_note_always_muted(self) -> None:
         for silent in (True, False, None):
             with self.subTest(silent=silent):
-                send = self._note(_rec(silent))
-                send.assert_awaited_once()
-                self.assertEqual(send.call_args.args[0], -100)
-                self.assertEqual(send.call_args.kwargs["message_thread_id"], 7)
-                self.assertIs(send.call_args.kwargs["disable_notification"], True)
+                primary, topic = _split(self._note(_rec(silent)))
+                self.assertEqual((len(primary), len(topic)), (1, 1))
+                self.assertEqual(topic[0].kwargs["message_thread_id"], 7)
+                self.assertIs(topic[0].kwargs["disable_notification"], True)
+                self.assertIn("Тема -100:7: «Утро» устарело", primary[0].args[1])
+                self.assertIs(primary[0].kwargs["disable_notification"], True)
+
+    def test_primary_chat_event_no_second_line(self) -> None:
+        """Событие в личке: строка «устарело» одна, второй о теме нет."""
+        rec = _rec(False)
+        rec["chat_id"], rec["thread_id"] = 1, None
+        send = self._note(rec)
+        send.assert_awaited_once()
+        self.assertIn("⌛", send.call_args.args[1])
+
+    def test_topic_note_names_topic_and_survives_failure(self) -> None:
+        app = _app(self.state, names={"-100:7": "Здоровье"})
+        asyncio.run(tg_events._topic_note(app, -100, 7, "«Утро» не запустилось", False))
+        send = app.bot.send_message
+        self.assertEqual(send.call_args.args, (1, "Тема «Здоровье»: «Утро» не запустилось"))
+        self.assertIs(send.call_args.kwargs["disable_notification"], False)
+        send.side_effect = RuntimeError("down")
+        asyncio.run(tg_events._topic_note(app, -100, 7, "x", False))  # не бросает
+
+    def test_resume_cut_topic_line_to_primary(self) -> None:
+        """Перезапуск оборвал ран события в обычной теме: строка в тему и в личку."""
+        store = events.event_dir(self.state)
+        rec = _rec(False)
+        self.assertTrue(events.reserve(store, rec))
+        events.update(store, rec["id"], status="started", started_at=time.time())
+        app = _app(self.state)
+        asyncio.run(tg_events._events_resume(app))
+        primary, topic = _split(app.bot.send_message)
+        self.assertEqual((len(primary), len(topic)), (1, 1))
+        self.assertIn("оборвал перезапуск", primary[0].args[1])
+        self.assertIs(primary[0].kwargs["disable_notification"], False)
+        self.assertEqual(events.load(store, rec["id"])["outcome"], "interrupted")
 
     def test_workshop_note_goes_to_primary_muted(self) -> None:
         for silent in (True, False):
@@ -67,8 +108,8 @@ class ExpiredNoteTests(unittest.TestCase):
         self.assertFalse(asyncio.run(tg_events._event_expired_note(app, _rec(False))))
 
     def test_resume_stale_one_muted_message(self) -> None:
-        """Срок вышел, пока бот лежал: одна строка при старте, без звука, и в
-        обычном чате, и в мастерской."""
+        """Срок вышел, пока бот лежал: при старте без звука одна строка из
+        мастерской (в личку), из обычной темы две (в тему и в личку)."""
         for workshop in ("", WORKSHOP):
             for silent in (True, False):
                 with self.subTest(workshop=workshop, silent=silent), tempfile.TemporaryDirectory() as tmp:
@@ -78,10 +119,10 @@ class ExpiredNoteTests(unittest.TestCase):
                     self.assertTrue(events.reserve(store, rec))
                     app = _app(state, workshop)
                     asyncio.run(tg_events._events_resume(app))
-                    send = app.bot.send_message
-                    send.assert_awaited_once()
-                    self.assertEqual(send.call_args.args[0], 1 if workshop else -100)
-                    self.assertIs(send.call_args.kwargs["disable_notification"], True)
+                    primary, topic = _split(app.bot.send_message)
+                    self.assertEqual((len(primary), len(topic)), (1, 0) if workshop else (1, 1))
+                    for call in primary + topic:
+                        self.assertIs(call.kwargs["disable_notification"], True)
                     self.assertEqual(events.load(store, rec["id"])["outcome"], "expired")
 
 
@@ -123,11 +164,11 @@ class QueueWakeTests(unittest.IsolatedAsyncioTestCase):
             for silent in (True, False):
                 with self.subTest(workshop=workshop, silent=silent):
                     rec = _rec(silent, now=1.0)
-                    send = await self._wake(rec, workshop)
-                    send.assert_awaited_once()
-                    self.assertIn("⌛", send.call_args.args[1])
-                    self.assertEqual(send.call_args.args[0], 1 if workshop else -100)
-                    self.assertIs(send.call_args.kwargs["disable_notification"], True)
+                    primary, topic = _split(await self._wake(rec, workshop))
+                    self.assertEqual((len(primary), len(topic)), (1, 0) if workshop else (1, 1))
+                    self.assertIn("⌛", (primary if workshop else topic)[0].args[1])
+                    for call in primary + topic:
+                        self.assertIs(call.kwargs["disable_notification"], True)
                     self.assertEqual(events.load(self.store, rec["id"])["outcome"], "expired")
 
     async def test_workshop_not_started_follows_silent(self) -> None:
@@ -162,8 +203,59 @@ class QueueWakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.bot.send_message.await_count, 2)
         self.assertIn("🛠", app.bot.send_message.call_args.args[1])
 
-    async def test_ordinary_chat_not_started_no_message(self) -> None:
-        send = await self._wake(_rec(False, now=None), "", check_live=False)
+    async def test_topic_not_started_line_to_primary_follows_silent(self) -> None:
+        """Лимит или отказ в обычной теме: строку в тему пишет ран, в личку одна
+        строка с именем темы, звук по silent."""
+        for silent in (True, False):
+            with self.subTest(silent=silent):
+                send = await self._wake(_rec(silent, now=None), "", check_live=False)
+                send.assert_awaited_once()
+                self.assertEqual(send.call_args.args[0], 1)
+                self.assertIn("Тема -100:7: «Утро» не запустилось", send.call_args.args[1])
+                self.assertIs(send.call_args.kwargs["disable_notification"], silent)
+
+    async def test_topic_error_line_to_primary(self) -> None:
+        send = await self._wake(_rec(False, now=None), "", boom=True)
+        send.assert_awaited_once()
+        self.assertIn("(сбой)", send.call_args.args[1])
+
+    async def test_error_after_start_does_not_say_not_started(self) -> None:
+        """Ран отработал, упала отправка ответа: «не запустилось» было бы неправдой."""
+        for workshop in ("", WORKSHOP):
+            with self.subTest(workshop=workshop):
+                rec = _rec(False, now=None)
+                events.reserve(self.store, rec)
+
+                async def fake(*_a, on_run_start=None, **_kw):
+                    on_run_start()
+                    raise RuntimeError("topic closed")
+
+                self.dispatch.side_effect = fake
+                app = _app(self.state, workshop)
+                await tg_events._make_event_wake(app)(-100, 7, "p", silent=False, event_id=rec["id"])
+                text = app.bot.send_message.call_args.args[1]
+                self.assertIn("«Утро» запустилось, но оборвалось сбоем бота", text)
+                self.assertNotIn("не запустилось", text)
+
+    async def test_run_that_told_about_its_crash_gets_no_second_line(self) -> None:
+        for workshop in ("", WORKSHOP):
+            with self.subTest(workshop=workshop):
+                rec = _rec(False, now=None)
+                events.reserve(self.store, rec)
+
+                async def fake(*_a, event_ref=None, **_kw):
+                    event_ref["crashed"] = True
+
+                self.dispatch.side_effect = fake
+                app = _app(self.state, workshop)
+                await tg_events._make_event_wake(app)(-100, 7, "p", silent=False, event_id=rec["id"])
+                app.bot.send_message.assert_not_awaited()
+                self.assertEqual(events.load(self.store, rec["id"])["outcome"], "error")
+
+    async def test_primary_chat_not_started_no_message(self) -> None:
+        rec = _rec(False, now=None)
+        rec["chat_id"], rec["thread_id"] = 1, None
+        send = await self._wake(rec, "", check_live=False)
         send.assert_not_awaited()
 
 

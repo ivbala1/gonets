@@ -11,7 +11,8 @@ from typing import Any, Awaitable, Callable
 
 from telegram.ext import Application, ContextTypes
 
-from . import events, tasks
+from . import events
+from .skills.news_digest import core as news
 from .claude_runner import SessionStore
 from .config import Config
 from .i18n import _
@@ -29,13 +30,12 @@ def _make_event_wake(app: Application) -> Callable[..., Awaitable[None]]:
     async def _event_wake(
         chat_id: int, thread_id: int | None, prompt: str, fresh: bool = False,
         untrusted: bool = False, silent: bool = False, event_id: str | None = None,
-        deal_asks: bool = False,
     ) -> None:
         if untrusted:
             # Текст события в ограждении: ран идёт свежей своей сессией, и её
             # первое сообщение иначе закрепило бы память за заказчиком из
             # чужого письма (ограждённое роутер Свода не считает).
-            prompt = _(_b.UNTRUSTED_PROMPT_NOTE) + tasks.fence(prompt)
+            prompt = _(_b.UNTRUSTED_PROMPT_NOTE) + news.fence(prompt)
         store = events.event_dir(cfg.state_dir)
         seen = {"started": False, "expired": False}
 
@@ -57,8 +57,8 @@ def _make_event_wake(app: Application) -> Callable[..., Awaitable[None]]:
         # handle_event запускает пробуждение отдельной задачей, флаг живёт в её
         # копии контекста; reset нужен, только если позвать без своей задачи.
         token = _b._SILENT_RUN.set(silent)
-        deal_token = _b._DEAL_ASKS.set(deal_asks and not untrusted)
         outcome = None
+        ref = _event_ref(store, event_id, silent)
         try:
             update = _b._synthetic_update(app.bot, chat_id, thread_id)
             ctx = ContextTypes.DEFAULT_TYPE(application=app)
@@ -68,7 +68,7 @@ def _make_event_wake(app: Application) -> Callable[..., Awaitable[None]]:
                 untrusted=untrusted, admitted=True,
                 on_run_start=run_started if event_id else None,
                 still_wanted=still_live if event_id else None, deferred=event_id is not None,
-                event_ref=_event_ref(store, event_id, silent, deal_asks),
+                event_ref=ref,
             )
             # Отказ остановкой до старта: файл остаётся принятым, после
             # рестарта пробуждение уйдёт само. Иначе событие отработано, в
@@ -78,11 +78,14 @@ def _make_event_wake(app: Application) -> Callable[..., Awaitable[None]]:
             stopped = not seen["started"] and bool(app.bot_data.get("stopping"))
             if not (refused is True and not seen["started"]) and not stopped:
                 outcome = ("ran" if seen["started"] else "expired" if seen["expired"] else "not started")
+            if ref is not None and ref.get("crashed"):
+                # Ран упал исключением до старта процесса: о сбое уже сказал сам
+                # путь рана (в тему и в личку), второй строки не нужно.
+                outcome = "error"
         except Exception:
             log.exception("event wake failed chat=%s", chat_id)
             outcome = "error"
         finally:
-            _b._DEAL_ASKS.reset(deal_token)
             _b._SILENT_RUN.reset(token)
         noted = False
         if event_id and outcome:
@@ -91,19 +94,28 @@ def _make_event_wake(app: Application) -> Callable[..., Awaitable[None]]:
                 noted = await _event_expired_note(app, events.load(store, event_id))
             _event_mark(store, event_id, status="done", outcome=outcome, done_at=time.time())
         key = f"{chat_id}:{thread_id}" if thread_id is not None else str(chat_id)
-        if outcome in ("not started", "expired", "error") and not noted and _b._is_background(cfg, key):
+        if outcome not in ("not started", "expired", "error") or (ref is not None and ref.get("crashed")):
+            return
+        what = (events.load(store, event_id) or {}).get("title") or "?"
+        why = {"not started": _("лимит или отказ, перенос назван в теме"),
+               "expired": _("срок вышел"), "error": _("сбой")}[outcome]
+        # Сбой после старта (ран отработал, упала отправка ответа): «не
+        # запустилось» было бы неправдой и звало бы повторить сделанное.
+        line = (_("«{what}» запустилось, но оборвалось сбоем бота; что успело сделаться, видно по журналу")
+                if outcome == "error" and seen["started"] else
+                _("«{what}» не запустилось ({why}), подробности в теме")).format(what=what, why=why)
+        if _b._is_background(cfg, key):
             # Фоновая тема (мастерская, отклики) заглушена: что наряд не
             # запустился (лимит, срок, сбой), Иван узнаёт в личке (проект
             # Домового 22.10.2026; отклики с 27.11.2026). Строка «устарело» уже
             # ушла в личку: второй о том же не нужно. Звук по тишине события.
-            with contextlib.suppress(Exception):
-                await app.bot.send_message(cfg.primary_chat_id, _(
-                    "{head}: «{what}» не запустилось ({why}), подробности в теме").format(
-                        head=_b._background_head(cfg, key),
-                        what=(events.load(store, event_id) or {}).get("title") or "?",
-                        why={"not started": _("лимит или отказ, перенос назван в теме"),
-                             "expired": _("срок вышел"), "error": _("сбой")}[outcome]),
-                    disable_notification=silent)
+            if not noted:
+                with contextlib.suppress(Exception):
+                    await app.bot.send_message(cfg.primary_chat_id, f"{_b._background_head(cfg, key)}: {line}",
+                                               disable_notification=silent)
+        elif outcome != "expired":
+            # Обычная тема: о сроке в личку уже сказал _event_expired_note.
+            await _topic_note(app, chat_id, thread_id, line, silent)
 
     return _event_wake
 
@@ -118,19 +130,19 @@ def _event_mark(store: Path, event_id: str | None, **fields: Any) -> bool:
         return False
 
 
-def _event_ref(store: Path, event_id: str | None, silent: bool, deal_asks: bool = False) -> dict | None:
+def _event_ref(store: Path, event_id: str | None, silent: bool) -> dict | None:
     """Что событие передаёт отложенному запуску при лимите: сам id (после
     рестарта событие с заданием /at не будится второй раз), срок и тишину
     (ревью Codex 22.10.2026)."""
     if not event_id:
         return None
     rec = events.load(store, event_id)
-    # deal_asks и poruch только истиной: задание /at без поля идёт обычным фоном.
+    # poruch только истиной: задание /at без поля идёт обычным фоном.
     # poruch: ран строки поручения Домового (events.is_poruch). Задание /at при
     # переносе лимитом её не несёт: оно теряет fresh и продолжило бы прежнюю
     # сессию темы (ревью Codex 27.11.2026); такой ран получает отказ, как фон.
     return {"event_id": event_id, "expires_at": rec.get("expires_at") if rec else None, "silent": silent,
-            "deal_asks": True if deal_asks else None, "poruch": True if events.is_poruch(rec) else None}
+            "poruch": True if events.is_poruch(rec) else None}
 
 
 def _event_show_target(app: Application, rec: dict) -> tuple[int, int | None, str]:
@@ -143,11 +155,39 @@ def _event_show_target(app: Application, rec: dict) -> tuple[int, int | None, st
     return rec["chat_id"], rec.get("thread_id"), ""
 
 
+async def _topic_note(app: Application, chat_id: int, thread_id: int | None, text: str,
+                      silent: bool) -> None:
+    """Запуск без Ивана в теме, которая не личка и не фоновая, не состоялся или
+    кончился сбоем: тема говорит об этом у себя, а Иван туда может не зайти.
+    Короткая строка в личку с именем темы (решение Ивана 30.11.2026). У лички и
+    фоновых тем свой путь, здесь для них ничего не делается."""
+    cfg: Config = app.bot_data["cfg"]
+    primary = getattr(cfg, "primary_chat_id", None)
+    key = f"{chat_id}:{thread_id}" if thread_id is not None else str(chat_id)
+    if primary is None or chat_id == primary or _b._is_background(cfg, key):
+        return
+    # Внутри тихого рана обёртка бота глушит любую отправку: звук задаётся здесь.
+    token = _b._SILENT_RUN.set(silent)
+    try:
+        names: SessionStore | None = app.bot_data.get("topic_names")
+        name = names.get(key) if names is not None else None
+        head = _("Тема «{name}»").format(name=name) if name else _("Тема {key}").format(key=key)
+        await app.bot.send_message(primary, f"{head}: {text}", disable_notification=silent)
+    except Exception:
+        # Зовётся из путей сбоя: своя ошибка не должна их оборвать.
+        log.exception("topic note to primary failed chat=%s", key)
+    finally:
+        _b._SILENT_RUN.reset(token)
+
+
 async def _event_expired_note(app: Application, rec: dict | None) -> bool:
     """Строка в чат: пробуждение устарело, не дождавшись очереди или рестарта.
-    Всегда без звука. True: строка ушла."""
+    Всегда без звука. True: строка ушла. Для обычной темы ещё строка в личку."""
     if not rec:
         return False
+    await _topic_note(app, rec["chat_id"], rec.get("thread_id"), _(
+        "«{title}» устарело в очереди и не запускалось, подробности в теме").format(
+            title=rec.get("title")), True)
     try:
         chat_id, thread_id, head = _event_show_target(app, rec)
         await app.bot.send_message(
@@ -209,6 +249,9 @@ async def _events_resume(app: Application) -> None:
                         raise
                     # Строка обычно доходит: пометка ставится, при следующем старте не повторится.
                     log.warning("event %s: interrupted note unconfirmed by Telegram, not repeated", eid)
+                await _topic_note(app, rec["chat_id"], rec.get("thread_id"), _(
+                    "«{title}» оборвал перезапуск бота посреди рана, подробности в теме").format(
+                        title=rec.get("title")), rec.get("silent") is True)
                 # Пометка после доставки: не дошло, скажет при следующем старте.
                 _event_mark(store, eid, status="done", outcome="interrupted", done_at=now)
             elif wake_fn is not None:
@@ -221,8 +264,7 @@ async def _events_resume(app: Application) -> None:
                 app.bot_data["admitted_events"] = app.bot_data.get("admitted_events", 0) + 1
                 task = asyncio.create_task(wake_fn(
                     rec["chat_id"], rec.get("thread_id"), note + str(rec.get("prompt") or ""),
-                    fresh, untrusted=untrusted, silent=silent, event_id=eid,
-                    deal_asks=rec.get("deal_asks") is True))
+                    fresh, untrusted=untrusted, silent=silent, event_id=eid))
                 tasks_set.add(task)
                 task.add_done_callback(tasks_set.discard)
 

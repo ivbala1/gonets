@@ -25,7 +25,7 @@ os.environ.setdefault("TELEGRAM_BOT_TOKEN", "1:test")
 os.environ.setdefault("TELEGRAM_ALLOWED_USER_IDS", "1")
 
 from claude_tg_bot import bot as botmod  # noqa: E402
-from claude_tg_bot import deals, events, handoff, login_expiry as le, notify, otklik, tg_cards, tg_deals, tg_events  # noqa: E402
+from claude_tg_bot import events, handoff, login_expiry as le, notify, otklik, tg_cards, tg_events  # noqa: E402
 from claude_tg_bot.skills.news_digest import __main__ as news  # noqa: E402
 
 
@@ -33,32 +33,6 @@ def _unconfirmed(cause: Exception | None = None) -> TimedOut:
     err = TimedOut()
     err.__cause__ = cause or httpx.ReadTimeout("")
     return err
-
-
-# ---- 1. карточка дела ----
-
-class DealCardTests(unittest.IsolatedAsyncioTestCase):
-    async def _open(self, error: Exception):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        cfg = SimpleNamespace(state_dir=Path(tmp.name))
-        ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"cfg": cfg}), bot=SimpleNamespace())
-        msg = SimpleNamespace(reply_text=AsyncMock(side_effect=error))
-        ok = await tg_deals._deal_open(ctx, msg, 1, None, ("Звонить?", ["да", "нет"]),
-                                       qsid="s", quuid="u", qepoch=0)
-        with deals.locked(deals.deals_dir(Path(tmp.name))) as data:
-            states = [d["state"] for d in data.values()]
-        return ok, states
-
-    async def test_unconfirmed_card_keeps_deal_open(self) -> None:
-        ok, states = await self._open(_unconfirmed())
-        self.assertTrue(ok, "False отправил бы тот же вопрос обычной карточкой")
-        self.assertEqual(states, ["asked"])
-
-    async def test_definite_failure_still_closes_deal(self) -> None:
-        ok, states = await self._open(BadRequest("nope"))
-        self.assertFalse(ok)
-        self.assertEqual(states, ["closed"])
 
 
 # ---- 2. карточка вопроса ----

@@ -65,12 +65,6 @@ def _warm_after_run(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, chat_key: str,
     _b._warm_schedule(ctx.application, chat_key)
 
 
-def _warm_forget(app: Application, chat_key: str) -> None:
-    if app.bot_data.get("warm", {}).pop(chat_key, None) is not None:
-        _warm_cancel(app, chat_key)
-        _warm_save(app)
-
-
 def _warm_save(app: Application) -> bool:
     """Отметки живых цепочек в state/: после перезапуска бота цепочка
     продолжается (warm_restore). Отметка пинга, который ушёл и ещё не

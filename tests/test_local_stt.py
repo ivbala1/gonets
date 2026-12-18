@@ -220,7 +220,7 @@ class VoiceFallbackTests(_VoiceBase):
         self.assertIn(_("распознал локально: кончились деньги на OpenAI или достигнут "
                         "лимит расходов проекта, пополнить или поднять лимит {url}").format(
                             url=voice.BILLING_URL), said)
-        self.assertIn("Привет, локально.", said)
+        self.assertNotIn("Привет, локально.", said)  # эха расшифровки нет (16.12.2026)
         self.assertEqual(len(self.runs), 1)
         self.assertIn("Привет, локально.", self.runs[0]["prompt"])
 
@@ -241,15 +241,20 @@ class VoiceFallbackTests(_VoiceBase):
         self.heard = "Через OpenAI."
         said = await self._voice()
         self.local.assert_not_awaited()
-        self.assertIn(_("🎙 Услышал: {heard}").format(heard="Через OpenAI."), said)
+        # Эха расшифровки нет (слово Ивана 16.12.2026), строки о локальном пути тоже.
+        self.assertNotIn("Через OpenAI.", said)
+        self.assertNotIn(_("распознал локально"), said)
+        self.assertIn("Через OpenAI.", self.runs[0]["prompt"])
 
     async def test_no_key_uses_local_directly(self) -> None:
         self.bot_data["openai"] = None
         stt = AsyncMock()
         said = await self._voice(stt)
         stt.assert_not_awaited()
-        self.assertIn(_("🎙 Услышал ({how}): {heard}").format(
-            how=_("распознал локально"), heard="Привет, локально."), said)
+        # Без ключа локальный путь обычный: ни эха, ни строки о нём.
+        self.assertNotIn("Привет, локально.", said)
+        self.assertNotIn(_("распознал локально"), said)
+        self.assertIn("Привет, локально.", self.runs[0]["prompt"])
         self.assertEqual(len(self.runs), 1)
 
     async def test_local_failure_keeps_quota_message(self) -> None:

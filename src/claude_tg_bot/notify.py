@@ -29,6 +29,7 @@ from pathlib import Path
 import httpx
 
 from .config import load_config, local_zone
+from .dashes import soften_dashes
 from .i18n import _
 from . import jsonstore, reactions, tg_api
 from .handoff import CHAT_KEY_ENV, SHOW_CHAT_KEY_ENV, parse_chat_key
@@ -81,7 +82,7 @@ def _run(argv: list[str] | None = None, *, any_chat: bool = True) -> tuple[int, 
         default="",
         help=(
             'inline-кнопки JSON: [[{"text":"...","data":"..."}],...] (ряды). '
-            "Прикрепляются только к ПОСЛЕДНЕМУ чанку. Невалидный JSON — ошибка до отправки."
+            "Прикрепляются только к ПОСЛЕДНЕМУ чанку. Невалидный JSON: ошибка до отправки."
         ),
     )
     parser.add_argument(
@@ -107,7 +108,10 @@ def _run(argv: list[str] | None = None, *, any_chat: bool = True) -> tuple[int, 
     text = ""
     if args.unpin is None:
         text = " ".join(args.text) if args.text else sys.stdin.read()
-        text = text.strip()
+        # Тире на дефис, как у ответа рана: через notify пишут Домовой и раны,
+        # хук против тире видит только запись в файлы (ревизия повторов
+        # 09.12.2026, п. 1). Код, ссылки и цитаты не трогаются.
+        text = soften_dashes(text).strip()
         if not text:
             print("usage: python -m claude_tg_bot.notify <text>  |  stdin", file=sys.stderr)
             return 1, None

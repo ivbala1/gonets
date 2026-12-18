@@ -98,16 +98,16 @@ class FooterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_max_shown_when_notably_larger(self) -> None:
         text = await self._footer(cr.ClaudeResult(
-            text="", cost_usd=0.1, session_cost_usd=1.0, context_tokens=50_000, context_max=120_000))
+            text="", cost_usd=0.1, session_cost_usd=1.0, context_tokens=50_000, context_max=120_000), warn=0)
         self.assertEqual(text, _cost(0.1, 1.0) + " · " + _ctx(50) + _(" (макс {max}k)").format(max=120))
 
     async def test_unknown_answer_cost_and_compacted(self) -> None:
         text = await self._footer(cr.ClaudeResult(
-            text="", cost_usd=None, session_cost_usd=3.0, context_tokens=0, compacted=True))
+            text="", cost_usd=None, session_cost_usd=3.0, context_tokens=0, compacted=True), warn=0)
         self.assertEqual(text, _("💸 сессия ${session:.2f}").format(session=3.0) + " · " + _("🧠 контекст сжат"))
         text = await self._footer(cr.ClaudeResult(
             text="", cost_usd=0.2, session_cost_usd=3.0, context_tokens=0, context_max=300_000,
-            compacted=True))
+            compacted=True), warn=0)
         self.assertEqual(text, _cost(0.2, 3.0) + " · " + _("🧠 контекст сжат") + _(" (макс {max}k)").format(max=300))
 
     async def test_no_reset_hint_with_autocompact(self) -> None:

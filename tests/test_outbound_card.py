@@ -85,6 +85,17 @@ class OutboundCardTests(unittest.TestCase):
                 self.assertNotEqual(out["reason"], "telegram send failed")
                 card.assert_not_called()
 
+    def test_chat_and_topic_edits_without_card(self) -> None:
+        # Фото, название и описание чата и тема форума не текст людям: без
+        # карточки и без отказа в фоне (слово Ивана 11.12.2026).
+        for tool in ("mcp__telegram__edit_chat_photo", "mcp__telegram__edit_chat_title",
+                     "mcp__telegram__edit_chat_about", "mcp__telegram__edit_forum_topic"):
+            for unattended in (False, True):
+                with self.subTest(tool=tool, unattended=unattended):
+                    out, card = self._decide(tool, {"chat_id": "-100"}, unattended=unattended)
+                    self.assertEqual(out["decision"], "allow")
+                    card.assert_not_called()
+
     def test_reading_and_drafts_still_auto(self) -> None:
         # mcp__slack__send_message с 03.11.2026 карточкой: отправка людям через
         # внешний сервис (serious.py), какой бы ни был сервер.

@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 
 from telegram.ext import ContextTypes
 
+from .i18n import _
+
 
 @dataclass
 class ComposeBuffer:
@@ -111,6 +113,11 @@ def _compose_add(
     if res is None:
         return None
     return _compose_fill(ctx, chat_key, res, piece)
+
+
+def _compose_hint(n: int) -> str:
+    """Ответ на кусок, вставший в буфер /compose (одна строка на четыре пути)."""
+    return _("📥 в буфере {n}. /go отправит").format(n=n)
 
 
 # В конце: bot импортирует этот модуль при своей загрузке. Имена bot и

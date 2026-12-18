@@ -84,6 +84,13 @@ class AskMarkerTests(unittest.TestCase):
         # Третий вопрос кнопками не станет, но и потеряться не должен.
         self.assertIn("<<ASK:C?|5|6>>", cleaned)
 
+    def test_no_limit_takes_every_marker(self) -> None:
+        # Бот берёт все вопросы и сам решает, какие кнопками, какие строкой:
+        # сырая метка в ответе не остаётся (17.12.2026).
+        asks, cleaned = extract_ask_markers("<<ASK:A?|1|2>> хвост <<ASK:B?|3|4>> <<ASK:C?|5|6>>", limit=None)
+        self.assertEqual([a[0] for a in asks], ["A?", "B?", "C?"])
+        self.assertEqual(cleaned, "хвост")
+
     def test_options_capped_at_four(self) -> None:
         asks, _ = extract_ask_markers("<<ASK:Q?|1|2|3|4|5|6>>")
         self.assertEqual(len(asks[0][1]), 4)
@@ -1029,3 +1036,34 @@ class QuietMarkerTests(unittest.TestCase):
         self.assertEqual(extract_quiet_marker("<<QUIET>>"), (True, ""))
         self.assertEqual(extract_quiet_marker("текст"), (False, "текст"))
         self.assertEqual(extract_quiet_marker("```\n<<QUIET>>\n```"), (False, "```\n<<QUIET>>\n```"))
+
+    def test_backticked_marker_as_last_line(self) -> None:
+        """Метка в кавычках одной последней строкой срабатывает: так модель
+        поставила её 15.12.2026, и тихий итог мастерской пришёл в личку."""
+        from claude_tg_bot.replies import extract_loud_marker, extract_quiet_marker
+        self.assertEqual(extract_quiet_marker("Отчёт.\n\n`<<QUIET>>`\n"), (True, "Отчёт."))
+        self.assertEqual(extract_quiet_marker("`<<QUIET>>`"), (True, ""))
+        # Упоминание посреди текста и чужая метка в конце не срабатывают.
+        mention = "Метка `<<QUIET>>` глушит итог.\nДальше текст."
+        self.assertEqual(extract_quiet_marker(mention), (False, mention))
+        loud_tail = "Отчёт.\n`<<LOUD>>`"
+        self.assertEqual(extract_quiet_marker(loud_tail), (False, loud_tail))
+        self.assertEqual(extract_loud_marker(loud_tail), (True, "Отчёт."))
+        # В конце строки с текстом и внутри незакрытого блока: нет.
+        inline = "Итог `<<QUIET>>`"
+        self.assertEqual(extract_quiet_marker(inline), (False, inline))
+        fenced = "```\n`<<QUIET>>`"
+        self.assertEqual(extract_quiet_marker(fenced), (False, fenced))
+
+    def test_backticked_later_and_ask_as_last_line(self) -> None:
+        """Та же ошибка у «позже» и вопроса кнопками (ревью 16.12.2026): правила
+        Домового пишут все метки в кавычках."""
+        from claude_tg_bot.replies import extract_ask_markers, extract_later_marker
+        self.assertEqual(extract_later_marker("Ответ.\n`<<LATER:30m|проверить сборку>>`"),
+                         (("30m", "проверить сборку"), "Ответ."))
+        bad = "Ответ.\n`<<LATER:30m>>`"   # без «|»: как раньше, остаётся как есть
+        self.assertEqual(extract_later_marker(bad), (None, bad))
+        mention = "Метка `<<LATER:30m|x>>` ставит проверку.\nДальше."
+        self.assertEqual(extract_later_marker(mention), (None, mention))
+        asks, rest = extract_ask_markers("Выбери.\n`<<ASK:Когда?|Сейчас|Потом>>`")
+        self.assertEqual((asks, rest), ([("Когда?", ["Сейчас", "Потом"])], "Выбери."))

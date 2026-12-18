@@ -8,16 +8,15 @@ import io
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from claude_tg_bot import config, notify, paths, restart_request, tasks  # noqa: E402
+from claude_tg_bot import config, notify, paths, restart_request  # noqa: E402
 from claude_tg_bot.skills.news_digest import __main__ as news_digest  # noqa: E402
-from claude_tg_bot.skills.task_new import __main__ as task_new  # noqa: E402
 
 PKG = ROOT / "src" / "claude_tg_bot"
 
@@ -61,7 +60,7 @@ def test_state_dir_absolute_and_home(monkeypatch, tmp_path) -> None:
 
 def test_hook_settings(monkeypatch, tmp_path) -> None:
     monkeypatch.delenv("CLAUDE_HOOK_SETTINGS", raising=False)
-    assert paths.hook_settings() == ROOT / "claude-hook-settings.json"
+    assert paths.hook_settings() == ROOT / "config" / "claude-hook-settings.json"
     monkeypatch.setenv("CLAUDE_HOOK_SETTINGS", str(tmp_path / "h.json"))
     assert paths.hook_settings() == tmp_path / "h.json"
 
@@ -71,11 +70,7 @@ def test_skills_follow_env_at_call_time(monkeypatch, tmp_path) -> None:
     то есть в момент вызова, а не при импорте."""
     monkeypatch.setenv("CLAUDE_TG_BOT_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("CLAUDE_HOOK_SETTINGS", str(tmp_path / "h.json"))
-    ask = tmp_path / "ask.py"
-    ask.write_text("")
-    monkeypatch.setattr(tasks, "two_mind_ask", lambda: ask)
     assert news_digest.state_root() == tmp_path / "news_digest"
-    assert f"{tmp_path / '2mind'}/" in tasks.think_rules()
     seen = {}
 
     def fake_run(args, **kw):
@@ -99,7 +94,7 @@ def test_config_uses_paths(monkeypatch, tmp_path) -> None:
             patch("sys.stderr", io.StringIO()) as err:
         cfg = config.load_config(skip_hook_validation=True)
     assert cfg.state_dir == ROOT / "state"
-    assert cfg.hook_settings_path == ROOT / "claude-hook-settings.json"
+    assert cfg.hook_settings_path == ROOT / "config" / "claude-hook-settings.json"
     assert (cfg.news_tg_chat_id, cfg.news_tg_thread_id) == (-100, None)
     assert "NEWS_TG_THREAD_ID" in err.getvalue()
 
@@ -146,26 +141,6 @@ def test_notify_cli_bad_config_is_rc_1() -> None:
 
 V4 = SimpleNamespace(approve_http_host="127.0.0.1", approve_http_port=8788, approve_shared_secret="",
                      state_dir=Path("/nonexistent"))
-
-
-def _task_new(post) -> int:
-    with patch.object(task_new, "load_config", return_value=V4), patch.object(task_new.httpx, "post", post), \
-            patch("sys.stderr", io.StringIO()), patch("sys.stdout", io.StringIO()):
-        return task_new.main(["слова задачи"])
-
-
-def test_task_new_codes() -> None:
-    ok = SimpleNamespace(status_code=200, json=lambda: {"text": "тема"}, text="")
-    refused = SimpleNamespace(status_code=403, json=lambda: {"error": "нет"}, text="")
-    broken = SimpleNamespace(status_code=502, json=lambda: {}, text="bad gateway")
-    assert _task_new(MagicMock(return_value=ok)) == 0
-    assert _task_new(MagicMock(return_value=refused)) == 2
-    assert _task_new(MagicMock(return_value=broken)) == 3
-    assert _task_new(MagicMock(side_effect=task_new.httpx.ReadTimeout("x"))) == 3
-    with patch.object(task_new, "load_config", side_effect=RuntimeError("плохо")), \
-            patch("sys.stderr", io.StringIO()) as err:
-        assert task_new.main(["слова"]) == 2
-    assert "плохо" in err.getvalue()
 
 
 def test_mailsend_bad_config_is_rc_2() -> None:

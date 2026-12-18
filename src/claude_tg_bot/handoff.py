@@ -47,6 +47,7 @@ from typing import Any
 
 from . import jsonstore
 from .config import agent_env
+from .dashes import soften_dashes
 from .i18n import N_, _
 from .limits import clock
 
@@ -228,7 +229,7 @@ def new_record(reason: str, site: str, chat_key: str, session: str, stream_port:
     token = secrets.token_urlsafe(32)
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
     rec = {
-        "id": uuid.uuid4().hex[:12], "reason": reason.strip()[:REASON_CAP],
+        "id": uuid.uuid4().hex[:12], "reason": soften_dashes(reason.strip())[:REASON_CAP],
         "site": site.strip()[:REASON_CAP], "chat_key": chat_key, "session": session,
         "stream_port": int(stream_port), "token_sha": token_sha(token), "status": DELIVERING,
         "created_ts": now, "expires": now + TTL_SECONDS, "chat_id": None, "message_id": None,
@@ -578,8 +579,17 @@ def _cmd_wait(args: argparse.Namespace, base: Path) -> int:
     return EXIT_CODES[status]
 
 
+class _Parser(argparse.ArgumentParser):
+    # Ошибка вызова кодом 1, а не 2 argparse: у `wait` код 2 значит «Иван не
+    # может пройти», и агент по нему бросает сайт (скилл browser). Подкоманды
+    # берут тот же класс (add_subparsers наследует parser_class).
+    def error(self, message: str):  # type: ignore[override]
+        self.print_usage(sys.stderr)
+        self.exit(1, _("{prog}: неверный вызов: {message}\n").format(prog=self.prog, message=message))
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="claude_tg_bot.handoff")
+    parser = _Parser(prog="claude_tg_bot.handoff")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_ask = sub.add_parser("ask", help="передать экран Ивану: сообщение с кнопками")
     p_ask.add_argument("--reason", required=True, help="что случилось, одной строкой")
@@ -587,7 +597,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ask.add_argument("--quiet", action="store_true", help="без звука (ночной ран)")
     p_ask.add_argument("--image", default="", help="картинка капчи с буквами: можно ответить текстом")
     p_ask.add_argument("--region", default="", help="x,y,ширина,высота капчи: на телефоне крупно только она")
-    p_wait = sub.add_parser("wait", help="ждать итога: 0 готово, 2 не может, 3 время вышло, 4 ответ")
+    p_wait = sub.add_parser("wait", help="ждать итога: 0 готово, 1 сбой или неверный вызов, 2 не может, 3 время вышло, 4 ответ")
     p_wait.add_argument("--id", required=True)
     p_wait.add_argument("--timeout", type=float, default=DEFAULT_WAIT)
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])

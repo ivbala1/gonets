@@ -150,6 +150,15 @@ class _LaterBase(_Base):
 
 
 class ScheduleLaterTests(_LaterBase):
+    def test_about_without_long_dash(self) -> None:
+        """Метка разбирается до замены тире в ответе: текст «позже» в строке
+        под ответом и в задании без тире (ревизия повторов 09.12.2026, п. 1)."""
+        jid, note = tg_at.schedule_later(self.ctx.application, str(GROUP), GROUP, None,
+                                         "30m", "проверить деплой — и логи", 1)
+        self.assertIsNotNone(jid)
+        self.assertIn("«проверить деплой - и логи»", note)
+        self.assertEqual(self.later_jobs()[jid]["about"], "проверить деплой - и логи")
+
     def test_written_to_disk(self) -> None:
         jid, note = tg_at.schedule_later(self.ctx.application, str(GROUP), GROUP, None,
                                          "30m", "проверить деплой", 1)
@@ -206,7 +215,8 @@ class DispatchLaterTests(_LaterBase):
         [job] = self.later_jobs().values()
         self.assertEqual(job["hops"], 1)
         self.assertNotIn("<<LATER", self.send_reply_text.await_args.args[2])
-        self.assertRegex(self.footer_text(), msg_re("⏰ позже: {when} «{about}» (отмена /at cancel {jid})"))
+        # Строки «⏰ позже» под ответом нет (слово Ивана 16.12.2026), задание стоит.
+        self.assertNotIn("⏰", self.footer_text())
 
     async def test_marker_before_ask_still_counts(self) -> None:
         # Маркер, за которым только служебные маркеры агента (ASK), стоит в конце
@@ -219,7 +229,6 @@ class DispatchLaterTests(_LaterBase):
     async def test_refusals_cut_marker(self) -> None:
         cases = (
             ({"unattended": True, "untrusted": True}, _("ран по чужому тексту (untrusted)")),
-            ({"permission_mode": "plan", "unattended": True}, _("на этапе /plan не работает")),
         )
         for kwargs, reason in cases:
             self.answer = "ok <<LATER:30m|x>>"
@@ -246,11 +255,9 @@ class DispatchLaterTests(_LaterBase):
         self.assertIn(_("в фоновой теме (мастерская, отклики) не работает"), self.footer_text())
 
     def test_refusal_reasons(self) -> None:
-        base = dict(untrusted=False, task=None, deal=None, workshop=False, plan=False, gpt=False, error=False)
+        base = dict(untrusted=False, workshop=False, gpt=False, error=False)
         self.assertEqual(botmod._later_refusal(**base), "")
         for key, value, reason in (
-            ("task", {"id": "t1"}, _("в теме задачи не работает")),
-            ("deal", {"id": "d1"}, _("в ходе дела не работает")),
             ("workshop", True, _("в фоновой теме (мастерская, отклики) не работает")),
             ("gpt", True, _("ответ GPT, а не claude")),
             ("error", True, _("ответ с ошибкой")),
@@ -277,10 +284,8 @@ class DispatchLaterTests(_LaterBase):
         # Отдельного уведомления нет: строка шага первой в футере ответа,
         # следом итог нового маркера.
         self.ctx.bot.send_message.assert_not_awaited()
-        footer = self.footer_text().splitlines()
-        self.assertEqual(footer[0], _("⏰ позже (сам назначил, шаг {n} из {total}): {about}").format(
-            n=1, total=3, about="uptime"))
-        self.assertRegex(footer[1], msg_re("⏰ позже: {when} «{about}» (отмена /at cancel {jid})"))
+        # Ни строки шага, ни строки нового «позже» (слово Ивана 16.12.2026).
+        self.assertNotIn("⏰", self.footer_text())
         [job] = self.later_jobs().values()
         self.assertEqual(job["hops"], 2)
         self.assertEqual(botmod._LATER_HOPS.get(), 0)
@@ -354,9 +359,12 @@ class DispatchLaterTests(_LaterBase):
         self.assertEqual(job["about"], "x")
         self.assertTrue(job["prompt"].startswith(tg_limits.LIMIT_RETRY_HEAD))
         self.answer = "готово"
-        await self.fire(next(iter(self.later_jobs())))
-        self.assertEqual(self.footer_text().splitlines()[0], _(
-            "⏰ позже (сам назначил, шаг {n} из {total}): {about}").format(n=1, total=3, about="x"))
+        with self.assertLogs(botmod.log, "INFO") as logs:
+            await self.fire(next(iter(self.later_jobs())))
+        # Строка шага только в журнале и с текстом проверки, не обёрткой повтора.
+        self.assertNotIn("⏰", self.footer_text())
+        self.assertTrue(any(_("⏰ позже (сам назначил, шаг {n} из {total}): {about}").format(
+            n=1, total=3, about="x") in line for line in logs.output))
 
     async def test_limit_deferral_keeps_about(self) -> None:
         jid, _note = tg_at.schedule_later(self.ctx.application, str(GROUP), GROUP, None, "30m", "деплой", 1)

@@ -8,14 +8,14 @@
   1. Код читает источники из sources.json (ленты Atom/RSS, страницы без
      ленты по разнице со вчерашним снимком, поиск GitHub, первая страница
      Hacker News) и отбрасывает виденное и старое.
-  2. claude -p без единого инструмента и MCP по profile.md выбирает до пяти
+  2. claude -p без единого инструмента и MCP по profile.md выбирает до MAX_ITEMS
      пунктов и отвечает JSON; ссылки код берёт из кандидатов, не из ответа.
   3. Каждый пункт уходит отдельным тихим сообщением (HTML, без превью) в тему
-     NEWS_TG_CHAT_ID/NEWS_TG_THREAD_ID с кнопками «В список» (бот дописывает
-     пункт в список Домового) и «Мимо» (отзыв для следующих отборов). Решения
-     Ивана 08.10.2026: по одному сообщению разом, все тихие, в пустой день
-     ничего, учиться только на «мимо»; кнопку «Прикрутить» убрали: ставить
-     что-то агент темы может только по ответу Ивана на пункт.
+     NEWS_TG_CHAT_ID/NEWS_TG_THREAD_ID с одной кнопкой «🔍 Подробнее» (сессия
+     разбора в приложении Claude; «В список» и «Мимо» убраны 03.12.2026).
+     Решения Ивана 08.10.2026: по одному сообщению разом, все тихие, в пустой
+     день ничего; кнопку «Прикрутить» убрали: ставить что-то агент темы может
+     только по ответу Ивана на пункт.
   4. Выпуск (с номерами сообщений) лежит в state/news_digest/digests, последняя
      подборка и отсеянное в state/news_digest/last.md. Отметка «видел» и
      снимки страниц сохраняются только для дошедшего: упал claude или
@@ -125,9 +125,14 @@ def installed_summary() -> str:
         data = json.loads((home / ".claude/plugins/installed_plugins.json").read_text(encoding="utf-8"))
         names = sorted((data.get("plugins") or data).keys())
         lines.append(_("Плагины и моды Claude Code на ПК: {names}").format(names=", ".join(names) or _("нет")))
-    with contextlib.suppress(OSError):
-        skills = sorted(p.name for p in (home / ".claude/skills").iterdir() if (p / "SKILL.md").is_file())
-        lines.append(_("Свои скиллы: {skills}").format(skills=", ".join(skills)))
+    # Скиллы заказчиков Свод ставит ссылками в ~/src/.claude/skills (с 01.12.2026):
+    # без них подборка не узнает новость об обновлении, для которого есть скилл.
+    skills: set[str] = set()
+    for root in (home / ".claude/skills", home / "src/.claude/skills"):
+        with contextlib.suppress(OSError):
+            skills.update(p.name for p in root.iterdir() if (p / "SKILL.md").is_file())
+    if skills:
+        lines.append(_("Свои скиллы: {skills}").format(skills=", ".join(sorted(skills))))
     # claude тем же путём, что и ран (CLAUDE_BIN, затем PATH); нет его: строки нет.
     for name, cmd in (("Claude Code", None), ("Codex CLI", "codex")):
         with contextlib.suppress(OSError, RuntimeError, subprocess.SubprocessError):

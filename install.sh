@@ -25,9 +25,9 @@ render() {  # render <template> <target>: substitute the absolute repository pat
   sed "s#@REPO@#${REPO}#g" "$1" > "$2"
 }
 
-if [ ! -f claude-hook-settings.json ]; then
-  render claude-hook-settings.example.json claude-hook-settings.json
-  echo "Rendered claude-hook-settings.json for ${REPO}"
+if [ ! -f config/claude-hook-settings.json ]; then
+  render config/claude-hook-settings.example.json config/claude-hook-settings.json
+  echo "Rendered config/claude-hook-settings.json for ${REPO}"
 fi
 
 .venv/bin/claude-tg-bot --check

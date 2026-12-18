@@ -4,7 +4,7 @@
 Запускается юнитом claude-tg-bot-down.service из OnFailure= основного юнита.
 Нарочно без пакета claude_tg_bot и без его venv: упасть мог как раз новый код
 или окружение. Только стандартная библиотека системного Python. Токен и чат
-берутся из .env рядом; в сообщение не идёт ничего из журнала. Шлёт ботом
+берутся из .env в корне бота; в сообщение не идёт ничего из журнала. Шлёт ботом
 тревог (ALERT_BOT_TOKEN, ALERT_CHAT_ID, ALERT_THREAD_ID: тот же бот и тема,
 что у сторожа ПК на роутере) прямо в облако (с токеном основного: по адресу
 основного); его нет или он не отправил: основным ботом в личку по
@@ -23,7 +23,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent
+# Корень бота: скрипт лежит в tools/, .env и git в корне.
+REPO = Path(__file__).resolve().parents[1]
 # Тот же адрес сервера Bot API, что у бота (claude_tg_bot.tg_api, строка
 # TELEGRAM_BOT_API_URL в .env): после logOut с облака запрос туда вернул бы
 # бота в облако. Пакет не импортируется (см. выше), поэтому проверка адреса
@@ -129,24 +130,14 @@ def main() -> int:
                               capture_output=True, text=True, timeout=10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         head = ""
-    if env.get("CLAUDE_TG_BOT_LANG", "").strip().lower() == "ru":
-        text = (
-            ("Проверка сообщения о падении, бот на самом деле работает.\n" if "--test" in sys.argv else "")
-            + "🔴 Бот claude-tg-bot упал и systemd его больше не поднимает"
-            + (f" (версия {head})" if head else "") + ".\n"
-            "Из Telegram его не починить: по ssh смотреть "
-            "journalctl --user -u claude-tg-bot -n 50, затем systemctl --user restart claude-tg-bot."
-            + (f"\nВ .env негодный {API_URL_ENV}: бот с ним не стартует." if bad_url else "")
-        )
-    else:
-        text = (
-            ("Test of the crash message, the bot is actually running.\n" if "--test" in sys.argv else "")
-            + "🔴 The bot is down and systemd no longer restarts it"
-            + (f" (version {head})" if head else "") + ".\n"
-            "It cannot be fixed from Telegram: over ssh check "
-            "journalctl --user -u claude-tg-bot -n 50, then systemctl --user restart claude-tg-bot."
-            + (f"\nBad {API_URL_ENV} in .env: the bot does not start with it." if bad_url else "")
-        )
+    text = (
+        ("Проверка сообщения о падении, бот на самом деле работает.\n" if "--test" in sys.argv else "")
+        + "🔴 Бот claude-tg-bot упал и systemd его больше не поднимает"
+        + (f" (версия {head})" if head else "") + ".\n"
+        "Из Telegram его не починить: по ssh смотреть "
+        "journalctl --user -u claude-tg-bot -n 50, затем systemctl --user restart claude-tg-bot."
+        + (f"\nВ .env негодный {API_URL_ENV}: бот с ним не стартует." if bad_url else "")
+    )
     # Бот тревог шлёт в облако. С токеном основного это вернуло бы основного
     # туда со своего сервера (ревью 08.11.2026): тогда в тот же чат по адресу
     # основного, а при негодном адресе не шлём им вовсе.

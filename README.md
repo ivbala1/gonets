@@ -15,8 +15,8 @@ transport for a proactive personal assistant.
 > **Status.** This is a personal project, published as is. It runs daily on
 > its author's machine. Issues and discussions are read, but no response or
 > support is promised. Code comments and the original commit history are in
-> Russian; bot messages are in English by default (`CLAUDE_TG_BOT_LANG=ru`
-> switches them to Russian).
+> Russian; bot messages are in Russian (since 2026-11-28 there is no English
+> translation).
 
 ## How it differs from other options
 
@@ -71,14 +71,7 @@ has to ask before it sends anything to people on your behalf.
   can send files back with a marker. Attachments over the Bot API's 20 MB
   limit are downloaded over MTProto by the bot itself (optional app keys).
 - **Project topics.** Name a forum topic after a project and it gets that
-  project's context automatically (`projects.json`), or set it with `/scope`.
-- **Task topics.** `/task <what to do>` (or `POST /task` from another
-  program) opens a dedicated topic. The agent first thinks (the rule is in
-  the prompt, not a lock) and says how it understood the task; a proposal gets one "▶️ Do it"
-  button (or just write "do it"). One run at a time for the whole bot: while
-  one runs, "Do it" elsewhere answers "busy" and the proposal waits. The
-  result stays in the topic; a task started from your private chat also
-  gets a one-line result there once the topic is closed.
+  project's context automatically (`config/projects.json`), or set it with `/scope`.
 - **Unattended work.** `/at` schedules a prompt; `POST /event` lets cron jobs,
   alerts and other programs notify you or wake the agent. Events that carry
   someone else's text (mail, chats) can be marked `untrusted`: the run gets
@@ -105,8 +98,7 @@ has to ask before it sends anything to people on your behalf.
   sends you a "bot is down" message.
 - **Login recovery from the phone.** `/login` re-authenticates Claude Code or
   Codex without a terminal.
-- **Skills.** A morning news digest with "add to backlog" and "start a task"
-  buttons, YouTube subtitles for summaries, transcription of long audio and video files (OpenAI, ffmpeg).
+- **Skills.** A morning news digest, YouTube subtitles for summaries, transcription of long audio and video files (OpenAI, ffmpeg).
   All optional.
 
 ## How it works
@@ -157,7 +149,7 @@ $EDITOR .env            # TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_IDS, CLAUDE_
 
 `install.sh` creates `.venv`, installs the package with voice support, copies
 `.env.example` to `.env` on the first run and stops so you can fill it in. On
-the second run it renders `claude-hook-settings.json` with the absolute path
+the second run it renders `config/claude-hook-settings.json` with the absolute path
 of this checkout, runs `claude-tg-bot --check` and, with `--systemd`, installs
 and starts a user unit (`loginctl enable-linger $USER` keeps it running after
 logout).
@@ -176,12 +168,11 @@ setting. The ones you need first:
 | `TELEGRAM_ALLOWED_CHAT_IDS` | groups where the bot works; empty means private chats only |
 | `CLAUDE_BIN` | absolute path to `claude` (systemd does not see your shell `PATH`) |
 | `CLAUDE_CWD` | the agent's working directory, by default your home |
-| `CLAUDE_TG_BOT_LANG` | `en` (default) or `ru` |
 | `APPROVE_WHITELIST_PATHS` | directories where file edits pass without a card |
 | `APPROVE_AUTO_CHAT_KEYS` | chats where every tool passes without a card; a conscious trade-off, empty by default |
 
 The agent's persona for Telegram (short answers, no code blocks in voice
-mode, how to ask with buttons) is in [`telegram-persona.md`](telegram-persona.md).
+mode, how to ask with buttons) is in [`rules/telegram-persona.md`](rules/telegram-persona.md).
 
 ## Security model
 
@@ -221,9 +212,8 @@ src/claude_tg_bot/
   hook_approve.py   PreToolUse hook (talks to the bot over loopback)
   claude_runner.py  claude -p with stream-json, process groups, timeouts
   codex_runner.py   Codex fallback
-  tasks.py          task topics
-  i18n.py, locales/ message language
-  skills/           news_digest, yt_subs, task_new, transcribe
+  i18n.py           message language (Russian)
+  skills/           news_digest, yt_subs, transcribe
 tests/              unit tests (pytest)
 ```
 
@@ -233,11 +223,10 @@ The Python package keeps its original name, `claude_tg_bot`.
 
 ```bash
 .venv/bin/python -m pytest -q
-.venv/bin/python tools/i18n_catalog.py check   # every message has an English translation
 ```
 
-Messages are written in Russian in the code and wrapped in `_()`; the English
-text lives in `src/claude_tg_bot/locales/en.json`. See `src/claude_tg_bot/i18n.py`.
+Messages are written in Russian in the code and wrapped in `_()`. See
+`src/claude_tg_bot/i18n.py`.
 
 ## License
 

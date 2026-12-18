@@ -5,4 +5,4 @@ Description=Gonets: message that the bot is down
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 @REPO@/bot-down-notify.py
+ExecStart=/usr/bin/python3 @REPO@/tools/bot-down-notify.py

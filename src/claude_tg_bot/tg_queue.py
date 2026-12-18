@@ -241,6 +241,8 @@ class PackItem:
     carried: str | None = None
     # Записи state/inflight.json этого сообщения: отложенное их называет.
     rids: list[str | None] = field(default_factory=list)
+    # Прочие сообщения склейки, которую везёт это сообщение: им тот же отказ.
+    gathered: tuple = ()
 
 
 @dataclass(eq=False)
@@ -352,6 +354,18 @@ async def _gather_flush(chat_key: str, batch: GatherBatch) -> None:
             batch.work = 0
 
 
+def _stop_refusal_first(app: Any, msg: Any) -> bool:
+    """Отказ при остановке под этим сообщением ещё не дан: отметить и ответить.
+    Загрузку куска склейки гасит остановка, и _end_cancelled с флашем пачки
+    отвечали оба (BACKLOG 27.11.2026). Сам объект в словаре держит id от
+    повтора; словарь живёт только до выхода процесса."""
+    told: dict[int, Any] = app.bot_data.setdefault("stop_refused", {})
+    if id(msg) in told:
+        return False
+    told[id(msg)] = msg
+    return True
+
+
 async def _gather_stop_defer(chat_key: str, batch: GatherBatch) -> None:
     """Остановка застала пачку в склейке: готовые куски ложатся в отложенные и
     уйдут после старта, а куски, ещё не докачанные и не распознанные, просят
@@ -373,6 +387,9 @@ async def _gather_stop_defer(chat_key: str, batch: GatherBatch) -> None:
                                         if piece is None)]
     log.warning("gathered request stopped by shutdown chat=%s deferred=%s", chat_key,
                 bool(replies) and replies[0][1] is not refusal)
+    app = batch.ctx.application
+    replies = [(m, line) for m, line in replies
+               if line is not refusal or _stop_refusal_first(app, m)]
     for target, line in replies:
         with contextlib.suppress(Exception):
             await target.reply_text(line)

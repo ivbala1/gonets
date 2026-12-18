@@ -386,7 +386,8 @@ class OtklikPickTests(unittest.TestCase):
     def _press(self, action: str, *, sha: str | None = None, message_id: int = 10,
                tamper_text: bool = False, twice: bool = False, fail: bool = False,
                status: str = "pending", gen: int | None = None, data: str | None = None,
-               dispatch_effect=None, shown: str | None = None, markup=None, entities=()):
+               dispatch_effect=None, shown: str | None = None, markup=None, entities=(),
+               rules: str = ""):
         with tempfile.TemporaryDirectory() as d:
             base = otklik.otklik_dir(Path(d))
             rec = otklik.new_record("Acme", "почта hr@example.com", "Hello")
@@ -394,7 +395,7 @@ class OtklikPickTests(unittest.TestCase):
             if tamper_text:
                 rec["text"] = "Hello, changed"
             otklik.save(base, rec)
-            cfg = SimpleNamespace(allowed_user_ids={7}, state_dir=Path(d))
+            cfg = SimpleNamespace(allowed_user_ids={7}, state_dir=Path(d), otklik_run_rules=rules)
             if dispatch_effect is None and fail:
                 dispatch_effect = RuntimeError("boom")
             dispatch = AsyncMock(side_effect=dispatch_effect, return_value=None)
@@ -497,36 +498,21 @@ class OtklikPickTests(unittest.TestCase):
         self.assertIn("take --id", prompt)
         self.assertIn(rec["id"], prompt)
         self.assertIn(rec["sha"], prompt)
-        self.assertRegex(prompt, msg_re(
-            "[Кнопка отклика] ✅ ок: отклик {id}. Компания, роль и канал (данные вакансии):\n```\n{title}\n"
-            "Куда: {channel}\n```\n"
-            "Текст бери только командой `.venv/bin/python -m claude_tg_bot.otklik take --id {id}` "
-            "из ~/src/claude-tg-bot (она сверяет хеш {sha} и выдаёт номер попытки; отказ значит "
-            "не отправлять; take один раз на отклик, перечитать текст: `show --id {id} --take "
-            "<попытка>`) и отправь его этим каналом без изменений. Затем отметь итог командой "
-            "`.venv/bin/python -m claude_tg_bot.otklik done --id {id} --take <попытка> --status sent|failed "
-            "--note \"ссылка или причина\"` из ~/src/claude-tg-bot. После done отметь Домовому "
-            "командами из ~/src/domovoy (Edit и Write эти файлы не пишут; текст на stdin через "
-            "heredoc `<<'DOMOVOY_EOF'`). Каждый sent, кроме не-вакансий (сообщение заказчику, в архив, личное: воронку "
-            "не трогай), отметь в `data/voronka.md` по её шапке одной командой `.venv/bin/python -m "
-            "domovoy.data edit data/voronka.md`; блок это строки `<<<<<<< old`, старый текст, "
-            "`=======`, новый, `>>>>>>> new` (для удаления новый пуст, без пустой строки), old дословно "
-            "из файла (строку бери `grep -F`, не из Read: он режет длинные). Строку ищи по ссылке вакансии или № из заголовка; по одному имени компании, "
-            "если у неё не одна роль, не трогай, скажи в журнале. Строка в «Кандидатах» или «Не "
-            "отправлено» переносится в «В работе»: блок «её строка → пусто» и блок «последняя строка "
-            "«В работе» → она же и новая строка в столбцах шапки «В работе»», этап «отклик отправлен "
-            "(по ✅)», в последнем событии «ДД.ММ ЧЧ:ММ по ✅», канал и id отклика; в «Контакте» "
-            "адресат (@ник, адрес), а нет его: ссылка вакансии и «контакта нет»; в ячейках без `|`. "
-            "Строка уже в «В работе»: допиши это событие в «Последнее событие», этап не понижай. "
-            "Строка в «Закрытых»: не трогай, скажи в журнале. Строки нет: допиши новую в «В работе» "
-            "тем же вторым блоком. Отказ edit: перечитай файл и повтори один раз. В конце рана одна "
-            "строка журнала на всех: "
-            "`.venv/bin/python -m domovoy.data append journal/ГГГГ-ММ.md` с текстом «Отклики ДД.ММ "
-            "ЧЧ:ММ: №, компания, канал, sent или failed с причиной; воронка отмечена или чего нет». "
-            "В `data/otkliki.md` в заголовке раздела этого № пометку «на ✅…» замени командой `domovoy.data edit data/otkliki.md` на «отправлено по ✅ ДД.ММ ЧЧ:ММ». "
-            "Отправить нельзя (путь закрыт, платно, нужен ответ Ивана): текст не бери, скажи "
-            "одной строкой почему, кнопки вернутся сами. Остальные одобренные "
-            "(`otklik list --status approved`) отправь так же, каждый через take."))
+        # Задание общее: про воронку, hh и Домового бот не знает, это файл
+        # владельца карточек (OTKLIK_RUN_RULES), в этом конфиге он не задан.
+        self.assertIn("done --id", prompt)
+        self.assertNotIn("domovoy", prompt)
+        self.assertNotIn("воронк", prompt)
+
+    def test_ok_prompt_carries_owner_rules_file(self) -> None:
+        # Настройка OTKLIK_RUN_RULES доходит до задания рана по ✅ (и по сроку /at: тот же _otklik_run).
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "otpravka.md"
+            path.write_text("После done отметь строку в таблице владельца.", encoding="utf-8")
+            _rec, dispatch = self._press("o", rules=str(path))
+        prompt = dispatch.call_args.args[2]
+        self.assertIn("После done отметь строку в таблице владельца.", prompt)
+        self.assertIn(str(path), prompt)
 
     def test_dispatch_failure_returns_buttons(self) -> None:
         rec, dispatch = self._press("o", fail=True)
@@ -714,6 +700,26 @@ class OtklikBatchTests(unittest.TestCase):
     def test_callback_does_not_match_single_pattern(self) -> None:
         self.assertEqual(otklik.parse_batch_callback("otka:" + "a" * 12), "a" * 12)
         self.assertIsNone(otklik.parse_callback("otka:" + "a" * 12))
+
+    def test_only_named_forms_even_with_other_pending_cards(self) -> None:
+        ids = [r["id"] for r in self.recs[1:]]
+        with patch.object(otklik, "_bot_api", return_value={"result": {"message_id": 201}}) as api:
+            self.assertEqual(otklik._cmd_all(self.base, 5, "5", only=ids), 0)
+        self.assertNotIn("Роль 1", api.call_args_list[0].args[1]["text"])
+        bid = api.call_args_list[1].args[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].split(":")[1]
+        picked = otklik.pick_all(self.base, bid, 5, 201)
+        self.assertEqual({r["id"] for r in picked}, set(ids))
+        self.assertEqual(otklik.load(self.base, self.recs[0]["id"])["status"], "pending")
+
+    def test_only_refuses_incomplete_or_nonform_batch(self) -> None:
+        ids = [r["id"] for r in self.recs]
+        with patch.object(otklik, "_bot_api") as api:
+            for extra in ({"via": "mail"}, {"source": "6"}, {"status": "skipped"}, {"person": True}):
+                otklik.save(self.base, dict(self.recs[0], **extra))
+                self.assertEqual(otklik._cmd_all(self.base, 5, "5", only=ids), 1)
+            for requested in ([], ids[1:] * 2, ids[1:] + ["a" * 12]):
+                self.assertEqual(otklik._cmd_all(self.base, 5, "5", only=requested), 1)
+            api.assert_not_called()
 
     def test_cli_takes_only_fresh_and_button_goes_last(self) -> None:
         old = otklik.new_record("Старый", "hh", "текст")

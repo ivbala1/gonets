@@ -138,7 +138,7 @@ class CostFooterSilentTests(unittest.TestCase):
     """Футер с расходом идёт сразу за ответом: второй звук на один ход лишний."""
 
     def test_footer_without_sound(self) -> None:
-        cfg = SimpleNamespace(show_cost_footer=True, context_warn_tokens=0, cost_footer_min_usd=0.0)
+        cfg = SimpleNamespace(show_cost_footer=True, context_warn_tokens=0)
         msg = SimpleNamespace(reply_text=AsyncMock())
         update = SimpleNamespace(message=msg)
         result = ClaudeResult(text="ok", cost_usd=0.5, session_cost_usd=1.0)
@@ -165,7 +165,7 @@ class HelpCommandTests(unittest.TestCase):
         self.assertNotIn("destructive", text)
         self.assertNotIn("итоговый план", text)
         self.assertIn(stop_word(), text)
-        # Карточка плана выключена (PLAN_CARDS по умолчанию 0): справка её не обещает (27.11.2026).
+        # Карточки плана нет (убрана 03.12.2026): справка её не обещает.
         self.assertNotIn("📋", text)
 
 
