@@ -585,7 +585,7 @@ async def _workshop_forward(ctx: ContextTypes.DEFAULT_TYPE, cfg: Config, chat_ke
     if fit:
         lead = _asks_as_text([a for a in asks if a not in fit])
         if utf16_len(lead) > quarter:
-            lead = split_for_telegram(lead, quarter)[0].rstrip() + _("\n… вопросы целиком в теме мастерской")
+            lead = split_for_telegram(lead, quarter)[0].rstrip() + (_("\n… вопросы целиком в теме откликов") if otk else _("\n… вопросы целиком в теме мастерской"))
         # Блок с кнопками целый и последний: нажатие читает вопрос из него
         # (обрезанный отдал бы выбор чужому «❓» из итога, ревью 18.12.2026).
         question = (lead + "\n\n" if lead else "") + ws_ask_block(fit[0])
@@ -3372,11 +3372,12 @@ async def _dispatch_to_claude_impl(
         # в ответ, ответ пересылается в личку (проект Домового 22.10.2026).
         # Ран по чужому тексту тоже без кнопок: его свежая сессия только
         # читает, отвечать на вопрос Иван будет Домовому (проект шага 1, 2.5).
-        # Вопросы мастерской (не темы откликов) приходят в личку кнопками:
+        # Вопросы мастерской и темы откликов приходят в личку кнопками:
         # первый под итогом, следующие своими сообщениями; нажатие идёт личке
         # ответом на это сообщение (tg_cards.on_workshop_ask_pick, слова Ивана
-        # 02.12.2026; несколько вопросов с 18.12.2026).
-        ws_asks = asks if (not untrusted and _is_workshop(cfg, chat_key)) else []
+        # 02.12.2026; несколько вопросов и тема откликов с 18.12.2026: «Почему
+        # нету кнопок?» на вопрос рана откликов строкой).
+        ws_asks = asks if (not untrusted and _is_background(cfg, chat_key)) else []
         ws_question = _asks_as_text(asks)
         reply = (reply.rstrip() + "\n\n" + ws_question).strip()
         asks = []

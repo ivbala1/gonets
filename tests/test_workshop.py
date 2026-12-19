@@ -142,6 +142,17 @@ class WorkshopDispatchTests(_Base):
         self.assertEqual([r[0].callback_data for r in calls[0].kwargs["reply_markup"].inline_keyboard],
                          ["wsq:1", "wsq:2"])
 
+    async def test_too_long_ask_in_otklik_topic_points_to_otkliki(self) -> None:
+        # Ревью 18.12.2026: вопросы темы откликов лежат в теме откликов, не в мастерской.
+        self.cfg.otklik_chat_key = f"{GROUP}:78"
+        self.cfg.telegram_text_limit = 800
+        long_q = "Очень длинный вопрос " * 12
+        self.answer = f"готово\n<<ASK: {long_q}? | да | нет>>\n<<ASK: Брать? | да | нет>>"
+        await self.dispatch("Отклик", msg=_msg(thread=78), unattended=True)
+        head = self._primary_calls()[0].args[1]
+        self.assertIn(_("\n… вопросы целиком в теме откликов"), head)
+        self.assertNotIn("теме мастерской", head)
+
     async def test_many_asks_keep_button_block_whole(self) -> None:
         # Ревью 18.12.2026: строки лишних вопросов вытесняли блок с кнопками, и
         # нажатие отвечало на чужой «❓» из текста итога.
@@ -260,14 +271,20 @@ class WorkshopDispatchTests(_Base):
         self.assertNotIn("<<ASK", text)
         self.assertTrue(text.endswith(_("Вопрос: {question} ({options})").format(question="C?", options="5; 6")), text)
 
-    async def test_otklik_topic_asks_stay_text(self) -> None:
+    async def test_otklik_topic_asks_as_buttons(self) -> None:
+        # Слова Ивана 18.12.2026 («Почему нету кнопок?»): вопрос рана откликов
+        # в личке кнопками, как у мастерской; второй своим сообщением.
         self.cfg.otklik_chat_key = f"{GROUP}:78"
         self.answer = "сбой отправки\n<<ASK: Повторить? | да | нет>>\n<<ASK: Кому? | Маше | Саше>>"
         await self.dispatch("Отклик", msg=_msg(thread=78), unattended=True)
         calls = self._primary_calls()
-        self.assertEqual(len(calls), 1)
-        self.assertIn(_("Вопрос: {question} ({options})").format(question="Кому?", options="Маше; Саше"), calls[0].args[1])
-        self.assertNotIn("reply_markup", calls[0].kwargs)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0].args[1].endswith("❓ Повторить?\n\n1. да\n2. нет"), calls[0].args[1])
+        self.assertNotIn("Вопрос: ", calls[0].args[1])
+        rows = calls[0].kwargs["reply_markup"].inline_keyboard
+        self.assertEqual([r[0].callback_data for r in rows], ["wsq:1", "wsq:2"])
+        self.assertIn("❓ Кому?", calls[1].args[1])
+        self.assertIn("reply_markup", calls[1].kwargs)
 
     async def test_ask_buttons_under_forward(self) -> None:
         # Слова Ивана 02.12.2026: вопрос мастерской в личке кнопками под итогом.
